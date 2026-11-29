@@ -106,6 +106,7 @@ sed -i '/alias menu=/d' /root/.bashrc 2>/dev/null || true
 rm -f /usr/local/bin/menu /bin/menu
 ln -sf /root/joif-core/menu.sh /usr/bin/menu
 ln -sf /root/joif-core/update.sh /usr/bin/joif-update
+ln -sf /root/joif-core/update.sh /usr/local/bin/joif-update
 ln -sf /root/joif-core/modules/system/network_tuning.sh /usr/bin/joif-bbr
 ln -sf /root/joif-core/modules/system/network_tuning.sh /usr/bin/bbr
 ln -sf /root/joif-core/modules/network/smartdns_client.sh /usr/local/bin/joif-smartdns
@@ -174,6 +175,31 @@ KbdInteractiveAuthentication yes
 PermitEmptyPasswords no
 ClientAliveInterval 30
 ClientAliveCountMax 2
+EOF
+
+HARDEN_CONF="/etc/ssh/sshd_config.d/90-joif-hardening.conf"
+HARDEN_BAK=""
+[ -f "$HARDEN_CONF" ] && HARDEN_BAK="${HARDEN_CONF}.bak.$(date +%s)" && cp -a "$HARDEN_CONF" "$HARDEN_BAK"
+cat << 'EOF' > "$HARDEN_CONF"
+GatewayPorts no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitUserRC no
+EOF
+mkdir -p /run/sshd && chmod 0755 /run/sshd
+if sshd -t 2>/dev/null; then
+    [ -n "$HARDEN_BAK" ] && rm -f "$HARDEN_BAK"
+else
+    [ -n "$HARDEN_BAK" ] && [ -f "$HARDEN_BAK" ] && mv -f "$HARDEN_BAK" "$HARDEN_CONF" || rm -f "$HARDEN_CONF"
+fi
+
+mkdir -p /etc/security/limits.d
+cat << 'EOF' > /etc/security/limits.d/99-joif-vpn.conf
+* soft nproc 32
+* hard nproc 64
+root soft nproc unlimited
+root hard nproc unlimited
 EOF
 safe_reload_ssh || echo -e "  ${yellow}⚠ No se pudo recargar SSH automáticamente; revisa sshd -t.${plain}"
 

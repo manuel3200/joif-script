@@ -16,6 +16,7 @@ const db = new sqlite3.Database(dbPath, (err) => {
     db.run('ALTER TABLE users ADD COLUMN alias TEXT;', () => {});
     db.run('ALTER TABLE users ADD COLUMN bytes_used INTEGER DEFAULT 0;', () => {});
     db.run('ALTER TABLE users ADD COLUMN data_limit_bytes INTEGER DEFAULT 0;', () => {});
+    db.run('ALTER TABLE users ADD COLUMN expires_at_ms INTEGER DEFAULT 0;', () => {});
   }
 });
 
@@ -51,6 +52,7 @@ const initDB = async () => {
           hwid TEXT,
           alias TEXT,
           expiration_date TEXT NOT NULL,
+          expires_at_ms INTEGER DEFAULT 0,
           max_connections INTEGER DEFAULT 1,
           bytes_used INTEGER DEFAULT 0,
           data_limit_bytes INTEGER DEFAULT 0,
@@ -87,10 +89,33 @@ const initDB = async () => {
   }
 };
 
-const ready = initDB();
+const ready = initDB().then(async () => {
+  try {
+    const res = await query('SELECT id, expiration_date FROM users WHERE COALESCE(expires_at_ms, 0) = 0');
+    for (const row of res.rows) {
+      const ms = Date.parse(row.expiration_date);
+      if (Number.isFinite(ms) && ms > 0) {
+        await query('UPDATE users SET expires_at_ms = ? WHERE id = ?', [ms, row.id]);
+      }
+    }
+  } catch (_) {}
+});
+
+async function getConfig(key, defaultValue = null) {
+  await ready;
+  const res = await query('SELECT value FROM admin_config WHERE key = ?', [key]);
+  return res.rows[0]?.value ?? defaultValue;
+}
+
+async function setConfig(key, value) {
+  await ready;
+  await query('INSERT OR REPLACE INTO admin_config (key, value) VALUES (?, ?)', [key, String(value)]);
+}
 
 module.exports = {
   query: async (sql, params) => { await ready; return query(sql, params); },
+  getConfig,
+  setConfig,
   ready,
   db
 };

@@ -117,6 +117,13 @@ UseDNS no
 
 # Permitir ráfagas de conexiones concurrentes para pools y múltiples usuarios
 MaxStartups 100:30:200
+
+# Hardening anti-SSRF / anti-abuso (joif-security-gate)
+GatewayPorts no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitUserRC no
 EOF
     [ -n "$CIPHERS_LIST" ] && echo "Ciphers ${CIPHERS_LIST}"
     [ -n "$KEX_LIST" ] && echo "KexAlgorithms ${KEX_LIST}"
@@ -149,6 +156,15 @@ else
     fi
     echo -e " ${yellow}⚠ Se realizó rollback de ${SSH_CONF}. El servicio SSH no fue reiniciado.${plain}"
 fi
+
+# Límites PAM anti-forkbomb por usuario VPN
+mkdir -p /etc/security/limits.d
+cat << 'EOF' > /etc/security/limits.d/99-joif-vpn.conf
+* soft nproc 32
+* hard nproc 64
+root soft nproc unlimited
+root hard nproc unlimited
+EOF
 
 echo -e "\n ${yellow}[*] Paso 4: Optimizando BadVPN UDP-GW (Puertos 7300 y 7200)...${plain}"
 BADVPN_BIN="/usr/local/bin/badvpn-udpgw"

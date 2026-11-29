@@ -7,6 +7,15 @@ const jwt = require('jsonwebtoken');
 require('dotenv').config();
 const security = require('./backend-security');
 const SESSION_SECRET = security.sessionSecret(__dirname);
+const PROXY_IP_SECRET = typeof security.proxyIpSecret === 'function'
+  ? security.proxyIpSecret(__dirname, process.env)
+  : SESSION_SECRET;
+const withLinuxMutex = typeof security.linuxMutex === 'function' ? security.linuxMutex : (fn) => fn();
+const sendInternalError = (res, tag, err) => (
+  typeof security.internalError === 'function'
+    ? security.internalError(res, tag, err)
+    : res.status(500).json({ error: 'Error interno del servidor.' })
+);
 
 const app = express();
 app.use(cors());
@@ -26,8 +35,23 @@ const checkLimiter = typeof security.createRateLimiter === 'function'
   ? security.createRateLimiter({ windowMs: 60 * 1000, max: 180 })
   : () => ({ allowed: true, retryAfterSec: 1 });
 
+function isLoopbackIp(ip) {
+  const clean = String(ip || '').replace(/^::ffff:/i, '').trim();
+  return clean === '127.0.0.1' || clean === '::1';
+}
+
 function clientIp(req) {
-  return (req && (req.ip || req.socket?.remoteAddress || req.headers?.['x-forwarded-for'])) || 'unknown';
+  const rawSocketIp = (req && (req.socket?.remoteAddress || req.ip)) || 'unknown';
+  if (req && req.headers && isLoopbackIp(rawSocketIp) && typeof security.verifyProxyClientIp === 'function') {
+    const verified = security.verifyProxyClientIp(
+      PROXY_IP_SECRET,
+      req.headers['x-joif-client-ip'],
+      req.headers['x-joif-client-ts'],
+      req.headers['x-joif-client-sig']
+    );
+    if (verified) return verified;
+  }
+  return String(rawSocketIp).replace(/^::ffff:/i, '').trim() || 'unknown';
 }
 
 // ============================================
@@ -37,9 +61,7 @@ const authMiddleware = (req, res, next) => {
   const apiKey = req.headers['x-api-key'];
   const expectedApiKey = process.env.API_KEY || process.env.NODE_API_SECRET;
   if (typeof apiKey === 'string' && typeof expectedApiKey === 'string' && expectedApiKey.length > 0) {
-    const bufA = Buffer.from(apiKey);
-    const bufB = Buffer.from(expectedApiKey);
-    if (bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB)) {
+    if (security.safeEqualStr(apiKey, expectedApiKey)) {
       req.user = { username: 'central_hub' };
       return next();
     }
@@ -86,7 +108,7 @@ app.post('/api/auth/login', async (req, res) => {
       res.status(401).json({ error: 'Credenciales incorrectas' });
     }
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendInternalError(res, 'API', err);
   }
 });
 
@@ -99,7 +121,7 @@ app.post('/api/auth/change-password', authMiddleware, async (req, res) => {
     await db.query("UPDATE admin_config SET value = 'false' WHERE key = 'needs_password_change'");
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendInternalError(res, 'API', err);
   }
 });
 
@@ -146,7 +168,7 @@ app.get('/api/users', authMiddleware, async (req, res) => {
     });
     res.json(enriched);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendInternalError(res, 'API', err);
   }
 });
 
@@ -162,109 +184,137 @@ app.post('/api/users', authMiddleware, async (req, res) => {
     const exists = await db.query('SELECT id FROM users WHERE username = ? OR (hwid IS NOT NULL AND hwid = ?)', [account.username, account.hwid || account.username]);
     if (exists.rowCount) return res.status(409).json({ error: 'La cuenta ya existe.' });
     if (process.platform === 'linux') {
-      try {
-        await security.run('sudo', ['-n', 'useradd', '-M', '-s', '/bin/false', '--badname', '--', account.nativeName]);
-        created = true;
-      } catch (err) {
+      await withLinuxMutex(async () => {
         try {
-          await security.run('sudo', ['-n', 'useradd', '-M', '-s', '/bin/false', '--', account.nativeName]);
+          await security.run('sudo', ['-n', 'useradd', '-M', '-s', '/bin/false', '--badname', '--', account.nativeName]);
           created = true;
-        } catch (_) {}
-        let existsOnLinux = false;
-        try {
-          await security.run('getent', ['passwd', account.nativeName]);
-          existsOnLinux = true;
-        } catch (_) {}
-        if (!existsOnLinux && !created) throw err;
-      }
-      await security.run('sudo', ['-n', 'chpasswd'], account.nativeName + ':' + account.password + '\n');
-      await security.run('sudo', ['-n', 'chage', '-E', account.date, '--', account.nativeName]);
+        } catch (err) {
+          try {
+            await security.run('sudo', ['-n', 'useradd', '-M', '-s', '/bin/false', '--', account.nativeName]);
+            created = true;
+          } catch (_) {}
+          let existsOnLinux = false;
+          try {
+            await security.run('getent', ['passwd', account.nativeName]);
+            existsOnLinux = true;
+          } catch (_) {}
+          if (!existsOnLinux && !created) throw err;
+        }
+        const chpasswdArgs = account.isHashed ? ['-n', 'chpasswd', '-e'] : ['-n', 'chpasswd'];
+        await security.run('sudo', chpasswdArgs, account.nativeName + ':' + account.password + '\n');
+        await security.run('sudo', ['-n', 'chage', '-E', account.date, '--', account.nativeName]);
+      });
     }
     const result = await db.query(
-      'INSERT INTO users (username, password, expiration_date, max_connections, hwid, alias, data_limit_bytes) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [account.username, account.password, account.expiresAt, account.connections, account.hwid, account.alias, dataLimitBytes]
+      'INSERT INTO users (username, password, expiration_date, expires_at_ms, max_connections, hwid, alias, data_limit_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [account.username, account.password, account.expiresAt, account.expiresAtMs || Date.parse(account.expiresAt), account.connections, account.hwid, account.alias, dataLimitBytes]
     );
     res.status(201).json({ message: 'Usuario creado con éxito', id: result.lastID, username: account.username, alias: account.alias, data_limit_bytes: dataLimitBytes });
   } catch (e) {
-    if (created) { try { await security.run('sudo', ['-n', 'userdel', '-f', '--', account.nativeName]); } catch (_) { console.error('Requiere reconciliar cuenta Linux después de un alta fallida.'); } }
-    res.status(500).json({ error: 'No se pudo crear la cuenta: ' + (e.message || 'Revisa los registros del servidor.') });
+    if (created) {
+      try { await withLinuxMutex(() => security.run('sudo', ['-n', 'userdel', '-f', '--', account.nativeName])); } catch (_) { console.error('Requiere reconciliar cuenta Linux después de un alta fallida.'); }
+    }
+    return sendInternalError(res, 'POST /api/users', e);
   }
 });
 
 app.delete('/api/users/:username', authMiddleware, async (req, res) => {
   try {
     const target = req.params.username;
-    const result = await db.query('SELECT id, username, hwid, alias FROM users WHERE username = ? OR hwid = ? OR alias = ?', [target, target, target]);
+    const result = await db.query('SELECT id, username, hwid, alias FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE LIMIT 1', [target, target]);
     if (!result.rowCount) return res.status(404).json({ error: 'Usuario no encontrado.' });
     const row = result.rows[0];
     const nativeName = security.linuxName(row.username);
     if (process.platform === 'linux') {
-      try { await security.run('sudo', ['-n', 'pkill', '-u', nativeName]); } catch (e) { if (e.exitCode !== 1) console.error(e); }
-      let exists = true; try { await security.run('getent', ['passwd', nativeName]); } catch (e) { if (e.exitCode === 2) exists = false; else throw e; }
-      if (exists) await security.run('sudo', ['-n', 'userdel', '-f', '--', nativeName]);
+      await withLinuxMutex(async () => {
+        try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', nativeName]); } catch (e) { if (e.exitCode !== 1) throw e; }
+        let exists = true;
+        try { await security.run('getent', ['passwd', nativeName]); } catch (e) { if (e.exitCode === 2) exists = false; else throw e; }
+        if (exists) await security.run('sudo', ['-n', 'userdel', '-f', '--', nativeName]);
+      });
     }
     await db.query('DELETE FROM users WHERE id = ?', [row.id]);
+    if (typeof security.clearMultiloginLock === 'function') security.clearMultiloginLock(row.username);
     res.json({ message: 'Usuario eliminado con éxito.' });
-  } catch (e) { res.status(500).json({ error: 'No se pudo eliminar la cuenta; se conserva el registro para reintentar.' }); }
+  } catch (e) { return sendInternalError(res, 'DELETE /api/users/:username', e); }
 });
 
 app.delete('/api/users', authMiddleware, async (req, res) => {
   try {
+    const mode = typeof security.getOperatingMode === 'function' ? security.getOperatingMode(process.env) : 'STANDALONE';
+    if (mode === 'MANAGED') {
+      const ts = req.headers && req.headers['x-auspex-timestamp'];
+      const sig = req.headers && req.headers['x-auspex-signature'];
+      const valid = typeof security.verifyHmacRequest === 'function' &&
+        security.verifyHmacRequest(process.env.AUSPEX_NODE_TOKEN, ts, 'DELETE /api/users', sig);
+      if (!valid) {
+        return res.status(403).json({ error: 'Borrado masivo deshabilitado en modo MANAGED sin firma válida de Auspex.' });
+      }
+    }
     const result = await db.query('SELECT id, username, hwid, alias FROM users');
     if (process.platform === 'linux') {
-      for (const row of result.rows) {
-        const nativeName = security.linuxName(row.username);
-        try { await security.run('sudo', ['-n', 'pkill', '-u', nativeName]); } catch (_) {}
-        try { await security.run('sudo', ['-n', 'userdel', '-f', '--', nativeName]); } catch (_) {}
-      }
+      await withLinuxMutex(async () => {
+        for (const row of result.rows) {
+          const nativeName = security.linuxName(row.username);
+          try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', nativeName]); } catch (_) {}
+          try { await security.run('sudo', ['-n', 'userdel', '-f', '--', nativeName]); } catch (_) {}
+        }
+      });
     }
     await db.query('DELETE FROM users');
     res.json({ message: 'Todos los usuarios han sido eliminados por completo.' });
-  } catch (e) { res.status(500).json({ error: 'No se pudo eliminar a todos los usuarios.' }); }
+  } catch (e) { return sendInternalError(res, 'DELETE /api/users', e); }
 });
 
 app.post('/api/users/:username/revoke', authMiddleware, async (req, res) => {
   try {
     const target = req.params.username;
-    const result = await db.query('SELECT id, username, hwid, alias FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE OR alias = ? COLLATE NOCASE LIMIT 1', [target, target, target]);
+    const result = await db.query('SELECT id, username, hwid, alias FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE LIMIT 1', [target, target]);
     if (!result.rowCount) return res.status(404).json({ error: 'Usuario no encontrado.' });
     const row = result.rows[0];
     const nativeName = security.linuxName(row.username);
     if (process.platform === 'linux') {
-      await security.run('sudo', ['-n', 'usermod', '-L', '--', nativeName]);
-      await security.run('sudo', ['-n', 'chage', '-E', '0', '--', nativeName]);
-      try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', nativeName]); } catch (e) { if (e.exitCode !== 1) throw e; }
+      await withLinuxMutex(async () => {
+        await security.run('sudo', ['-n', 'usermod', '-L', '--', nativeName]);
+        await security.run('sudo', ['-n', 'chage', '-E', '0', '--', nativeName]);
+        try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', nativeName]); } catch (e) { if (e.exitCode !== 1) throw e; }
+      });
     }
     await db.query("UPDATE users SET status = 'revoked' WHERE id = ?", [row.id]);
     res.json({ message: 'Cuenta revocada.' });
-  } catch (e) { res.status(500).json({ error: 'No se pudo revocar la cuenta; reintenta la operación.' }); }
+  } catch (e) { return sendInternalError(res, 'POST /api/users/:username/revoke', e); }
 });
 
 app.post('/api/users/:username/unlock', authMiddleware, async (req, res) => {
   try {
     const target = req.params.username;
-    const result = await db.query('SELECT id, username, hwid, alias, expiration_date FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE OR alias = ? COLLATE NOCASE LIMIT 1', [target, target, target]);
+    const result = await db.query('SELECT id, username, hwid, alias, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE LIMIT 1', [target, target]);
     if (!result.rowCount) return res.status(404).json({ error: 'Usuario no encontrado.' });
     const row = result.rows[0];
     const nativeName = security.linuxName(row.username);
-    const expMs = Date.parse(row.expiration_date);
+    const expMs = Number(row.expires_at_ms) > 0 ? Number(row.expires_at_ms) : Date.parse(row.expiration_date);
     if (!Number.isFinite(expMs) || expMs <= Date.now()) {
       return res.status(400).json({ error: 'La cuenta está vencida; renueva su fecha antes de desbloquearla.' });
     }
-    const chageDate = new Date(Math.ceil(expMs / 86400000) * 86400000).toISOString().slice(0, 10);
+    const chageDate = typeof security.computeChageDate === 'function'
+      ? security.computeChageDate(expMs)
+      : new Date(Math.ceil(expMs / 86400000) * 86400000).toISOString().slice(0, 10);
     if (process.platform === 'linux') {
-      await security.run('sudo', ['-n', 'usermod', '-U', '--', nativeName]);
-      await security.run('sudo', ['-n', 'chage', '-E', chageDate, '--', nativeName]);
+      await withLinuxMutex(async () => {
+        await security.run('sudo', ['-n', 'usermod', '-U', '--', nativeName]);
+        await security.run('sudo', ['-n', 'chage', '-E', chageDate, '--', nativeName]);
+      });
     }
     await db.query("UPDATE users SET status = 'active' WHERE id = ?", [row.id]);
+    if (typeof security.clearMultiloginLock === 'function') security.clearMultiloginLock(row.username);
     res.json({ message: 'Cuenta reactivada con éxito.' });
-  } catch (e) { res.status(500).json({ error: 'No se pudo reactivar la cuenta.' }); }
+  } catch (e) { return sendInternalError(res, 'POST /api/users/:username/unlock', e); }
 });
 
 const handlePatchUser = async (req, res) => {
   try {
     const target = req.params.username;
-    const result = await db.query('SELECT id, username, password, hwid, alias, expiration_date, max_connections, status, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE OR alias = ? COLLATE NOCASE LIMIT 1', [target, target, target]);
+    const result = await db.query('SELECT id, username, password, hwid, alias, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, max_connections, status, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE LIMIT 1', [target, target]);
     if (!result.rowCount) return res.status(404).json({ error: 'Usuario no encontrado.' });
     const row = result.rows[0];
     let patch;
@@ -277,6 +327,7 @@ const handlePatchUser = async (req, res) => {
     let nextAlias = patch.alias !== undefined ? patch.alias : row.alias;
     let nextMax = patch.max_connections !== undefined ? patch.max_connections : row.max_connections;
     let nextExp = patch.expiresAt !== undefined ? patch.expiresAt : row.expiration_date;
+    let nextExpMs = patch.expiresAtMs !== undefined ? patch.expiresAtMs : (Number(row.expires_at_ms) || Date.parse(row.expiration_date) || 0);
     let nextLimitBytes = patch.data_limit_bytes !== undefined ? patch.data_limit_bytes : (Number(row.data_limit_bytes) || 0);
     let nextBytesUsed = patch.reset_traffic ? 0 : (Number(row.bytes_used) || 0);
     let nextStatus = row.status;
@@ -285,9 +336,11 @@ const handlePatchUser = async (req, res) => {
       const dup = await db.query('SELECT id FROM users WHERE (username = ? OR hwid = ?) AND id != ?', [patch.hwid, patch.hwid, row.id]);
       if (dup.rowCount) return res.status(409).json({ error: 'El nuevo HWID ya está asignado a otra cuenta.' });
       if (process.platform === 'linux') {
-        try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', currentNative]); } catch (e) { if (e.exitCode !== 1) throw e; }
-        await security.run('sudo', ['-n', 'usermod', '-l', patch.hwid, '--', currentNative]);
-        await security.run('sudo', ['-n', 'chpasswd'], patch.hwid + ':' + patch.hwid + '\n');
+        await withLinuxMutex(async () => {
+          try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', currentNative]); } catch (e) { if (e.exitCode !== 1) throw e; }
+          await security.run('sudo', ['-n', 'usermod', '-l', patch.hwid, '--', currentNative]);
+          await security.run('sudo', ['-n', 'chpasswd'], patch.hwid + ':' + patch.hwid + '\n');
+        });
       }
       currentNative = patch.hwid;
       nextUsername = patch.hwid;
@@ -295,22 +348,27 @@ const handlePatchUser = async (req, res) => {
       nextHwid = patch.hwid;
     } else if (patch.password !== undefined) {
       if (process.platform === 'linux') {
-        await security.run('sudo', ['-n', 'chpasswd'], currentNative + ':' + patch.password + '\n');
+        const chArgs = typeof security.isSha512Crypt === 'function' && security.isSha512Crypt(patch.password)
+          ? ['-n', 'chpasswd', '-e']
+          : ['-n', 'chpasswd'];
+        await withLinuxMutex(() => security.run('sudo', chArgs, currentNative + ':' + patch.password + '\n'));
       }
       nextPassword = patch.password;
     }
 
     const quotaOkNow = nextLimitBytes === 0 || nextBytesUsed < nextLimitBytes;
-    const dateFutureNow = Number.isFinite(Date.parse(nextExp)) && Date.parse(nextExp) > Date.now();
+    const dateFutureNow = Number.isFinite(nextExpMs) && nextExpMs > Date.now();
     const shouldUnlock = (patch.expiresAt !== undefined && patch.isFuture) || (row.status === 'quota_exhausted' && quotaOkNow && dateFutureNow);
 
     if (patch.expiresAt !== undefined || shouldUnlock) {
       if (process.platform === 'linux') {
-        const chageDate = patch.chageDate || new Date(Math.ceil(Date.parse(nextExp) / 86400000) * 86400000).toISOString().slice(0, 10);
-        await security.run('sudo', ['-n', 'chage', '-E', chageDate, '--', currentNative]);
-        if (shouldUnlock) {
-          await security.run('sudo', ['-n', 'usermod', '-U', '--', currentNative]);
-        }
+        const chageDate = patch.chageDate || (typeof security.computeChageDate === 'function' ? security.computeChageDate(nextExpMs) : new Date(Math.ceil(nextExpMs / 86400000) * 86400000).toISOString().slice(0, 10));
+        await withLinuxMutex(async () => {
+          await security.run('sudo', ['-n', 'chage', '-E', chageDate, '--', currentNative]);
+          if (shouldUnlock) {
+            await security.run('sudo', ['-n', 'usermod', '-U', '--', currentNative]);
+          }
+        });
       }
       if (shouldUnlock && row.status !== 'active') {
         nextStatus = 'active';
@@ -318,8 +376,8 @@ const handlePatchUser = async (req, res) => {
     }
 
     await db.query(
-      'UPDATE users SET username = ?, password = ?, hwid = ?, alias = ?, max_connections = ?, expiration_date = ?, status = ?, bytes_used = ?, data_limit_bytes = ? WHERE id = ?',
-      [nextUsername, nextPassword, nextHwid, nextAlias, nextMax, nextExp, nextStatus, nextBytesUsed, nextLimitBytes, row.id]
+      'UPDATE users SET username = ?, password = ?, hwid = ?, alias = ?, max_connections = ?, expiration_date = ?, expires_at_ms = ?, status = ?, bytes_used = ?, data_limit_bytes = ? WHERE id = ?',
+      [nextUsername, nextPassword, nextHwid, nextAlias, nextMax, nextExp, nextExpMs, nextStatus, nextBytesUsed, nextLimitBytes, row.id]
     );
 
     res.json({
@@ -331,11 +389,12 @@ const handlePatchUser = async (req, res) => {
         alias: nextAlias,
         max_connections: nextMax,
         expiration_date: nextExp,
+        expires_at_ms: nextExpMs,
         data_limit_bytes: nextLimitBytes,
         status: nextStatus
       }
     });
-  } catch (e) { res.status(500).json({ error: 'No se pudo actualizar la cuenta: ' + (e.message || 'error interno') }); }
+  } catch (e) { return sendInternalError(res, 'PATCH /api/users/:username', e); }
 };
 if (typeof app.patch === 'function') app.patch('/api/users/:username', authMiddleware, handlePatchUser);
 app.post('/api/users/:username/update', authMiddleware, handlePatchUser);
@@ -352,7 +411,7 @@ app.post('/api/users/purge-demos', authMiddleware, async (req, res) => {
     const summary = await reconciler.purgeExpiredDemos(db, security.run, Date.now(), graceHours * 60 * 60 * 1000);
     res.json({ message: `Purga completada: ${summary.purged} cuentas Demo eliminadas.`, ...summary });
   } catch (e) {
-    res.status(500).json({ error: e.message || 'No se pudo purgar las demos.' });
+    return sendInternalError(res, 'POST /api/users/purge-demos', e);
   }
 });
 
@@ -433,7 +492,7 @@ app.get('/api/system/status', authMiddleware, async (req, res) => {
       services
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendInternalError(res, 'API', err);
   }
 });
 
@@ -474,7 +533,7 @@ app.get(['/check', '/api/check'], authMiddleware, async (req, res) => {
     const userList = userRes.rows.map(row => row.username);
     res.json(userList);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendInternalError(res, 'API', err);
   }
 });
 
@@ -496,15 +555,27 @@ async function handleCheckUser(id, req, res) {
     if (trafficCollector) {
       try { await trafficCollector.flushToDb(db); } catch (_) {}
     }
+    let derivedHwid = target;
+    if (typeof security.deriveHwidUsername === 'function') {
+      try { derivedHwid = security.deriveHwidUsername(target); } catch (_) {}
+    }
     const userRes = await db.query(
-      'SELECT username, hwid, alias, expiration_date, max_connections, status, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE OR alias = ? COLLATE NOCASE LIMIT 1',
-      [target, target, target]
+      'SELECT username, hwid, alias, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, max_connections, status, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE OR username = ? COLLATE NOCASE LIMIT 1',
+      [target, target, derivedHwid]
     );
     if (userRes.rowCount === 0) {
       return res.status(404).json({ error: 'Usuario no encontrado' });
     }
 
     const user = userRes.rows[0];
+    if (typeof security.isMultiloginLocked === 'function' && security.isMultiloginLocked(user.username)) {
+      return res.status(403).json({
+        error: 'Sesión bloqueada temporalmente por multilogin.',
+        status: 'multilogin_locked',
+        username: user.username
+      });
+    }
+
     const bytesUsed = Number(user.bytes_used) > 0 ? Number(user.bytes_used) : 0;
     const limitBytes = Number(user.data_limit_bytes) > 0 ? Number(user.data_limit_bytes) : 0;
     const formattedUsage = typeof security.formatTrafficBytes === 'function' ? security.formatTrafficBytes(bytesUsed) : '0.00 MB';
@@ -522,13 +593,14 @@ async function handleCheckUser(id, req, res) {
       });
     }
 
-    if (user.status !== 'active' || !Number.isFinite(Date.parse(user.expiration_date)) || Date.parse(user.expiration_date) <= Date.now()) {
+    const expiresAtMs = Number(user.expires_at_ms) > 0 ? Number(user.expires_at_ms) : Date.parse(user.expiration_date);
+    if (user.status !== 'active' || !Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
       return res.status(403).json({ error: 'Cuenta vencida o revocada.' });
     }
     const linuxUser = user.username;
 
     // Calcular días restantes
-    const expDate = new Date(user.expiration_date);
+    const expDate = new Date(expiresAtMs);
     const now = new Date();
     const diffTime = expDate - now;
     const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
@@ -543,7 +615,7 @@ async function handleCheckUser(id, req, res) {
       } catch (_) { console.error('[CheckUser] No se pudieron consultar las conexiones.'); }
     }
 
-    const expDateStr = user.expiration_date.split('T')[0];
+    const expDateStr = expDate.toISOString().split('T')[0];
     const [year, month, day] = expDateStr.split('-');
     const formattedDate = `${day}/${month}/${year}`;
 
@@ -551,6 +623,7 @@ async function handleCheckUser(id, req, res) {
       count_connections: activeConnections,
       expiration_date: formattedDate,
       expiration_days: diffDays > 0 ? diffDays : 0,
+      expires_at_ms: expiresAtMs,
       limit_connections: user.max_connections,
       time_online: timeOnline,
       username: user.username,
@@ -562,7 +635,7 @@ async function handleCheckUser(id, req, res) {
       limit_data: formattedLimit
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return sendInternalError(res, 'CheckUser', err);
   }
 }
 
@@ -593,5 +666,15 @@ if (trafficCollector && typeof setInterval === 'function') {
 
 const PORT = process.env.PORT || 3000;
 (db.ready || Promise.resolve()).then(() => app.listen(PORT, () => {
-  console.log(`Edge Node Manager & Web Panel Backend ejecutándose en http://localhost:${PORT}`);
+  const mode = typeof security.getOperatingMode === 'function' ? security.getOperatingMode(process.env) : 'STANDALONE';
+  console.log(`Edge Node Manager & Web Panel Backend ejecutándose en http://localhost:${PORT} (Modo: ${mode})`);
+  if (mode === 'MANAGED') {
+    try {
+      const { createAuspexClient } = require('./auspex-client');
+      const client = createAuspexClient({ db, trafficCollector, security, env: process.env });
+      client.start();
+    } catch (e) {
+      console.error('[AUSPEX] No se pudo iniciar cliente WSS:', e.message);
+    }
+  }
 })).catch(() => { console.error("La base de datos no está lista. El servidor no se inició."); process.exitCode = 1; });

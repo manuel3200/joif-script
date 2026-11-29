@@ -14,6 +14,7 @@ FW_BIN="/usr/local/bin/joif-firewall"
 
 CHAIN_TORRENT="JOIF_FW_TORRENT"
 CHAIN_SPAM="JOIF_FW_SPAM"
+CHAIN_SSRF="JOIF_FW_SSRF"
 CHAIN_CUSTOM="JOIF_FW_CUSTOM"
 
 TORRENT_STRINGS=(
@@ -43,6 +44,7 @@ plain="${plain:-\033[0m}"
 load_fw_conf() {
     BLOCK_TORRENT=0
     BLOCK_SPAM=0
+    BLOCK_SSRF=1
     CUSTOM_PORTS=""
     CUSTOM_KEYWORDS=""
     if [ -f "$FW_CONF" ]; then
@@ -55,6 +57,7 @@ save_fw_conf() {
     cat << EOF > "$FW_CONF"
 BLOCK_TORRENT=${BLOCK_TORRENT:-0}
 BLOCK_SPAM=${BLOCK_SPAM:-0}
+BLOCK_SSRF=${BLOCK_SSRF:-1}
 CUSTOM_PORTS="${CUSTOM_PORTS:-}"
 CUSTOM_KEYWORDS="${CUSTOM_KEYWORDS:-}"
 EOF
@@ -130,6 +133,49 @@ apply_fw_rules() {
             unlink_and_destroy_chain "$bin" "$CHAIN_SPAM"
         fi
 
+        # 2b. Cadena Anti-SSRF Oracle Cloud (bloquea 127.0.0.0/8, 169.254.0.0/16 IMDS y RFC1918 para usuarios VPN UID 1000-65533)
+        if [ "${BLOCK_SSRF:-1}" = "1" ]; then
+            "$bin" -N "$CHAIN_SSRF" 2>/dev/null || true
+            "$bin" -F "$CHAIN_SSRF"
+            # Excluir cuentas base administrativas del SO (ubuntu, opc, debian, admin)
+            for base_u in ubuntu opc debian admin; do
+                local base_uid
+                base_uid=$(id -u "$base_u" 2>/dev/null || true)
+                if [[ "$base_uid" =~ ^[0-9]+$ ]] && [ "$base_uid" -ge 1000 ]; then
+                    "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner "$base_uid" -j RETURN 2>/dev/null || true
+                fi
+            done
+            if [ "$bin" = "iptables" ]; then
+                # Excepciones estrictas necesarias para BadVPN UDPGW y DNS local / SmartDNS
+                "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d 127.0.0.1/32 -p tcp --dport 7300 -j RETURN 2>/dev/null || true
+                "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d 127.0.0.1/32 -p tcp --dport 7200 -j RETURN 2>/dev/null || true
+                "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d 127.0.0.53/32 -p udp --dport 53 -j RETURN 2>/dev/null || true
+                "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d 127.0.0.53/32 -p tcp --dport 53 -j RETURN 2>/dev/null || true
+                "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d 127.0.0.1/32 -p udp --dport 53 -j RETURN 2>/dev/null || true
+                "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d 127.0.0.1/32 -p tcp --dport 53 -j RETURN 2>/dev/null || true
+                if [ -f /etc/joif-smartdns-client.conf ]; then
+                    local sd_ip
+                    sd_ip=$(grep -m1 '^SMARTDNS_IP=' /etc/joif-smartdns-client.conf 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
+                    if [[ "$sd_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+                        "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d "${sd_ip}/32" -p udp --dport 53 -j RETURN 2>/dev/null || true
+                        "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d "${sd_ip}/32" -p tcp --dport 53 -j RETURN 2>/dev/null || true
+                    fi
+                fi
+                # Bloquear loopback restante (API :3000, SSH :22), Oracle Cloud IMDS y redes privadas RFC1918
+                for cidr in 127.0.0.0/8 169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+                    "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d "$cidr" -j DROP 2>/dev/null || true
+                done
+            else
+                # Espejo IPv6 Anti-SSRF
+                for cidr6 in ::1/128 fe80::/10 fc00::/7; do
+                    "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d "$cidr6" -j DROP 2>/dev/null || true
+                done
+            fi
+            "$bin" -C OUTPUT -j "$CHAIN_SSRF" 2>/dev/null || "$bin" -I OUTPUT 1 -j "$CHAIN_SSRF" 2>/dev/null || true
+        else
+            unlink_and_destroy_chain "$bin" "$CHAIN_SSRF"
+        fi
+
         # 3. Cadena Personalizada (puertos + palabras clave)
         if [ -n "${CUSTOM_PORTS:-}" ] || [ -n "${CUSTOM_KEYWORDS:-}" ]; then
             ensure_chain_linked "$bin" "$CHAIN_CUSTOM"
@@ -154,7 +200,7 @@ apply_fw_rules() {
     done
 
     # Instalar/actualizar servicio systemd para persistencia tras reinicios
-    if [ "${BLOCK_TORRENT:-0}" = "1" ] || [ "${BLOCK_SPAM:-0}" = "1" ] || [ -n "${CUSTOM_PORTS:-}" ] || [ -n "${CUSTOM_KEYWORDS:-}" ]; then
+    if [ "${BLOCK_TORRENT:-0}" = "1" ] || [ "${BLOCK_SPAM:-0}" = "1" ] || [ "${BLOCK_SSRF:-1}" = "1" ] || [ -n "${CUSTOM_PORTS:-}" ] || [ -n "${CUSTOM_KEYWORDS:-}" ]; then
         install_fw_service
     fi
 }
@@ -186,6 +232,7 @@ disable_fw_runtime() {
     for bin in "${bins[@]}"; do
         unlink_and_destroy_chain "$bin" "$CHAIN_TORRENT"
         unlink_and_destroy_chain "$bin" "$CHAIN_SPAM"
+        unlink_and_destroy_chain "$bin" "$CHAIN_SSRF"
         unlink_and_destroy_chain "$bin" "$CHAIN_CUSTOM"
     done
 }
@@ -210,12 +257,14 @@ count_blocked_packets() {
 show_blocked_list() {
     load_fw_conf
     ui_title "LISTA ACTUAL DE BLOQUEOS Y ESTADÍSTICAS"
-    local t_st="${red}INACTIVO${plain}" s_st="${red}INACTIVO${plain}"
+    local t_st="${red}INACTIVO${plain}" s_st="${red}INACTIVO${plain}" ssrf_st="${red}INACTIVO${plain}"
     [ "${BLOCK_TORRENT:-0}" = "1" ] && t_st="${green}ACTIVO${plain} (${cyan}$(count_blocked_packets "$CHAIN_TORRENT") pkts bloqueados${plain})"
     [ "${BLOCK_SPAM:-0}" = "1" ] && s_st="${green}ACTIVO${plain} (${cyan}$(count_blocked_packets "$CHAIN_SPAM") pkts bloqueados${plain})"
+    [ "${BLOCK_SSRF:-1}" = "1" ] && ssrf_st="${green}ACTIVO${plain} (${cyan}$(count_blocked_packets "$CHAIN_SSRF") pkts bloqueados${plain})"
 
     echo -e "  ${white}Anti-Torrent / P2P  :${plain} ${t_st}"
     echo -e "  ${white}Anti-SPAM (SMTP)    :${plain} ${s_st}"
+    echo -e "  ${white}Anti-SSRF OCI/Local :${plain} ${ssrf_st}"
     if has_xt_string; then
         echo -e "  ${white}Módulo xt_string    :${plain} ${green}Soportado por Kernel${plain}"
     else
@@ -453,6 +502,7 @@ case "${1:-}" in
         load_fw_conf
         BLOCK_TORRENT=1
         BLOCK_SPAM=1
+        BLOCK_SSRF=1
         save_fw_conf
         apply_fw_rules
         ;;

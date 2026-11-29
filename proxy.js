@@ -1,8 +1,8 @@
 'use strict';
 
 const net = require('node:net');
-const path = require('node:path');
 try { require('dotenv').config(); } catch {}
+const security = require('./backend-security');
 
 const PROXY_PORT = Number(process.env.PROXY_PORT) || 80;
 const SSH_PORT = Number(process.env.SSH_PORT) || 22;
@@ -46,6 +46,27 @@ function parseTarget(headerValue, defaultPort) {
   return defaultPort;
 }
 
+function rewriteBufferWithSignedClientIp(buffer, headerEnd, delimiterLength, remoteIp, secret) {
+  const headerText = buffer.subarray(0, headerEnd).toString('latin1');
+  const bodyPart = buffer.subarray(headerEnd + delimiterLength);
+  const lines = headerText.split(/\r?\n/);
+  const filtered = lines.filter((line, idx) => {
+    if (idx === 0) return true;
+    const lower = line.toLowerCase();
+    return !lower.startsWith('x-joif-client-ip:') &&
+      !lower.startsWith('x-joif-client-ts:') &&
+      !lower.startsWith('x-joif-client-sig:');
+  });
+  if (secret) {
+    const signed = security.signProxyClientIp(secret, remoteIp || 'unknown');
+    filtered.push(`X-Joif-Client-IP: ${signed.ip}`);
+    filtered.push(`X-Joif-Client-Ts: ${signed.ts}`);
+    filtered.push(`X-Joif-Client-Sig: ${signed.sig}`);
+  }
+  const rebuiltHeader = Buffer.from(filtered.join('\r\n') + '\r\n\r\n', 'latin1');
+  return bodyPart.length > 0 ? Buffer.concat([rebuiltHeader, bodyPart]) : rebuiltHeader;
+}
+
 function createProxyServer(options = {}) {
   let database = options.db;
   if (!database) {
@@ -55,12 +76,22 @@ function createProxyServer(options = {}) {
       database = null;
     }
   }
-  const listenPort = options.proxyPort || PROXY_PORT;
   const defaultSshPort = options.sshPort || SSH_PORT;
   const apiPort = options.apiPort || Number(process.env.PORT) || 3000;
   const v2rayPort = Number(options.v2rayPort ?? process.env.V2RAY_PORT) || 0;
   const rawV2Path = String(options.v2rayPath || process.env.V2RAY_PATH || '/v2ray').trim();
   const v2rayPath = rawV2Path.startsWith('/') ? rawV2Path : '/' + rawV2Path;
+  const managedMode = options.managed !== undefined
+    ? Boolean(options.managed)
+    : security.getOperatingMode() === 'MANAGED';
+  let ipSignSecret = options.proxyIpSecret || null;
+  if (!ipSignSecret) {
+    try {
+      ipSignSecret = security.proxyIpSecret(__dirname);
+    } catch (_) {
+      ipSignSecret = null;
+    }
+  }
 
   const server = net.createServer((clientSocket) => {
     // 1. Optimización para latencia cero en juegos (Desactivar Nagle)
@@ -106,11 +137,34 @@ function createProxyServer(options = {}) {
       const headerText = buffer.subarray(0, headerEnd).toString('latin1');
       const remainingBytes = buffer.subarray(headerEnd + delimiterLength);
 
-      // Si es una petición HTTP a la API, CheckUser o Panel Web (/panel), reenviar al backend Node.js (3000)
       const firstLine = headerText.split(/\r?\n/)[0] || '';
-      if (/^(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)\s+(\/api\/|\/check|\/health|\/panel(?:\/|\?|\s|$))/i.test(firstLine)) {
+      const isPublicCheckOrHealth = /^(GET|POST|OPTIONS|HEAD)\s+(\/api\/check(?:\/|\?|\s|$)|\/check(?:\/|\?|\s|$)|\/checkUser(?:\/|\?|\s|$)|\/api\/checkUser(?:\/|\?|\s|$)|\/health(?:\/|\?|\s|$)|\/api\/health(?:\/|\?|\s|$))/i.test(firstLine);
+      const isAdminApiOrPanel = /^(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)\s+(\/api\/|\/panel(?:\/|\?|\s|$))/i.test(firstLine);
+
+      // En modo MANAGED, cerrar puerta trasera del puerto 80: solo permitir /check* y /health hacia :3000
+      if (managedMode && isAdminApiOrPanel && !isPublicCheckOrHealth) {
+        try {
+          clientSocket.write(
+            'HTTP/1.1 403 Forbidden\r\n' +
+            'Content-Type: application/json\r\n' +
+            'Connection: close\r\n\r\n' +
+            '{"error":"Acceso administrativo bloqueado en puerto 80 (modo MANAGED)."}\r\n'
+          );
+          clientSocket.destroy();
+        } catch (_) {}
+        return;
+      }
+
+      if (isPublicCheckOrHealth || (!managedMode && isAdminApiOrPanel)) {
+        const forwardedBuffer = rewriteBufferWithSignedClientIp(
+          buffer,
+          headerEnd,
+          delimiterLength,
+          clientSocket.remoteAddress,
+          ipSignSecret
+        );
         const apiSocket = net.createConnection({ port: apiPort, host: '127.0.0.1' }, () => {
-          apiSocket.write(buffer);
+          apiSocket.write(forwardedBuffer);
           clientSocket.pipe(apiSocket);
           apiSocket.pipe(clientSocket);
         });
@@ -167,12 +221,14 @@ function createProxyServer(options = {}) {
         }
       }
 
-      // 4. Validación de HWID contra SQLite si se proporcionó
+      // 4. Validación de HWID contra SQLite si se proporcionó (soporta HWID directo y derivado h_<24hex>)
       if (hwid && database) {
         try {
+          let derived = hwid;
+          try { derived = security.deriveHwidUsername(hwid); } catch (_) {}
           const result = await database.query(
-            'SELECT username, status, expiration_date FROM users WHERE hwid = ? COLLATE NOCASE OR username = ? COLLATE NOCASE',
-            [hwid, hwid]
+            'SELECT username, status, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms FROM users WHERE hwid = ? COLLATE NOCASE OR username = ? COLLATE NOCASE OR username = ? COLLATE NOCASE LIMIT 1',
+            [hwid, hwid, derived]
           );
 
           if (!result || result.rowCount === 0) {
@@ -182,8 +238,8 @@ function createProxyServer(options = {}) {
           }
 
           const user = result.rows[0];
-          const expires = Date.parse(user.expiration_date);
-          if (user.status !== 'active' || (Number.isFinite(expires) && expires <= Date.now())) {
+          const expires = Number(user.expires_at_ms) > 0 ? Number(user.expires_at_ms) : Date.parse(user.expiration_date);
+          if (user.status !== 'active' || (Number.isFinite(expires) && expires <= Date.now()) || security.isMultiloginLocked(user.username)) {
             clientSocket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nCuenta suspendida o expirada.\r\n');
             clientSocket.destroy();
             return;
@@ -258,6 +314,7 @@ function parseCliArgs() {
 
 if (require.main === module) {
   const { proxyPorts, sshPort, v2rayPort, v2rayPath } = parseCliArgs();
+  const mode = security.getOperatingMode();
   const servers = [];
 
   for (const port of proxyPorts) {
@@ -267,12 +324,12 @@ if (require.main === module) {
       process.exit(1);
     });
     server.listen(port, '0.0.0.0', () => {
-      console.log(`🚀 [PROXY-NODE] WebSocket Proxy activo en 0.0.0.0:${port}`);
+      console.log(`🚀 [PROXY-NODE] WebSocket Proxy activo en 0.0.0.0:${port} (Modo: ${mode})`);
     });
     servers.push(server);
   }
 
-  console.log(`➡️ [PROXY-NODE] SSH -> 127.0.0.1:${sshPort} | Panel -> /panel | Puertos: ${proxyPorts.join(', ')}`);
+  console.log(`➡️ [PROXY-NODE] SSH -> 127.0.0.1:${sshPort} | Puertos: ${proxyPorts.join(', ')} | Rutas admin puerto 80: ${mode === 'MANAGED' ? 'BLOQUEADAS' : '/panel habilitado'}`);
   if (v2rayPort > 0) {
     console.log(`➡️ [PROXY-NODE] Multiplexado V2Ray/Xray activo: ${v2rayPath} -> 127.0.0.1:${v2rayPort}`);
   }
@@ -291,4 +348,4 @@ if (require.main === module) {
   process.on('SIGTERM', shutdown);
 }
 
-module.exports = { createProxyServer, parseTarget, parsePorts, RESPONSE_101 };
+module.exports = { createProxyServer, parseTarget, parsePorts, rewriteBufferWithSignedClientIp, RESPONSE_101 };

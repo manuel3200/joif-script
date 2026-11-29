@@ -4,7 +4,153 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const reserved = new Set(['root', 'daemon', 'bin', 'sys', 'nobody', 'sshd', 'www-data', 'postgres', 'mysql']);
+const reserved = new Set([
+  'root', 'daemon', 'bin', 'sys', 'nobody', 'sshd', 'www-data',
+  'postgres', 'mysql', 'ubuntu', 'opc', 'debian', 'admin', 'systemd-network'
+]);
+const BASE_OS_USERS = new Set(['ubuntu', 'opc', 'debian', 'admin', 'nobody', 'systemd-network']);
+
+function getOperatingMode(env = process.env) {
+  const url = String(env.AUSPEX_SYNC_URL || '').trim();
+  const token = String(env.AUSPEX_NODE_TOKEN || '').trim();
+  return (url && token) ? 'MANAGED' : 'STANDALONE';
+}
+
+function deriveHwidUsername(hwid) {
+  const clean = String(hwid || '').trim();
+  if (!clean || clean.length > 256) throw Error('HWID inválido.');
+  if (/^h_[0-9a-f]{24}$/.test(clean)) return clean;
+  const digest = crypto.createHash('sha256').update(`joif_hwid_v1:${clean}`).digest('hex').slice(0, 24);
+  return `h_${digest}`;
+}
+
+function isSha512Crypt(value) {
+  return typeof value === 'string' && /^\$6\$(rounds=\d+\$)?[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{86}$/.test(value);
+}
+
+function computeChageDate(expiresAtMs, now = Date.now()) {
+  const ts = Number(expiresAtMs);
+  if (!Number.isFinite(ts) || ts <= now) return '1970-01-02';
+  // Para cuentas de horas/minutos (<= 48h), fijar chage -E a +2 días UTC como respaldo;
+  // el corte exacto al segundo lo ejecuta el reconciliador con expires_at_ms.
+  const minFloor = now + 2 * 86400000;
+  const effective = (ts - now <= 48 * 3600 * 1000) ? Math.max(ts, minFloor) : ts;
+  return new Date(Math.ceil(effective / 86400000) * 86400000).toISOString().slice(0, 10);
+}
+
+function createLinuxMutex() {
+  let chain = Promise.resolve();
+  return function withLock(fn) {
+    const next = chain.then(() => fn(), () => fn());
+    chain = next.then(() => {}, () => {});
+    return next;
+  };
+}
+const linuxMutex = createLinuxMutex();
+
+function safeEqualStr(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function proxyIpSecret(dir, env = process.env) {
+  const base = sessionSecret(dir, env);
+  return crypto.createHmac('sha256', base).update('joif-proxy-client-ip-v1').digest('hex');
+}
+
+function signProxyClientIp(secret, ip, tsMs = Date.now()) {
+  const cleanIp = String(ip || '').replace(/^::ffff:/i, '').trim() || 'unknown';
+  const ts = String(Math.floor(Number(tsMs) || Date.now()));
+  const sig = crypto.createHmac('sha256', String(secret)).update(`${cleanIp}|${ts}`).digest('hex');
+  return { ip: cleanIp, ts, sig };
+}
+
+function verifyProxyClientIp(secret, ip, ts, sig, now = Date.now(), maxSkewMs = 30000) {
+  const tsNum = Number(ts);
+  if (!ip || !Number.isFinite(tsNum) || Math.abs(now - tsNum) > maxSkewMs) return null;
+  const cleanIp = String(ip).replace(/^::ffff:/i, '').trim();
+  if (!cleanIp || /[\r\n\s]/.test(cleanIp)) return null;
+  const expected = crypto.createHmac('sha256', String(secret)).update(`${cleanIp}|${Math.floor(tsNum)}`).digest('hex');
+  if (!safeEqualStr(String(sig || ''), expected)) return null;
+  return cleanIp;
+}
+
+function verifyHmacRequest(secret, timestampSec, rawBody, signature, maxSkewSec = 300, nowMs = Date.now()) {
+  const ts = Number(timestampSec);
+  const nowSec = Math.floor(nowMs / 1000);
+  if (!secret || !Number.isFinite(ts) || Math.abs(nowSec - ts) > maxSkewSec) return false;
+  const expected = crypto.createHmac('sha256', String(secret)).update(`${ts}.${rawBody}`).digest('hex');
+  return safeEqualStr(String(signature || ''), expected);
+}
+
+// Fórmula exacta compatible 1:1 con auspex-sync/src/crypto-utils.js
+function computeStateHash(secret, activeUsers) {
+  const canonical = (Array.isArray(activeUsers) ? activeUsers : [])
+    .map((u) => {
+      const exp = Number(u.expires_at_ms ?? u.expires_at ?? (u.expiration_date ? Date.parse(u.expiration_date) : 0)) || 0;
+      const maxC = Number(u.max_connections) || 1;
+      const quota = Number(u.quota_bytes ?? u.data_limit_bytes) || 0;
+      return `${u.username}|${exp}|${maxC}|${quota}`;
+    })
+    .sort()
+    .join('\n');
+  return 'sha256:' + crypto.createHmac('sha256', String(secret)).update(canonical).digest('hex');
+}
+
+function parseEtcPasswdVpnUsers(passwdContent) {
+  const found = [];
+  if (typeof passwdContent !== 'string') return found;
+  for (const line of passwdContent.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const parts = trimmed.split(':');
+    if (parts.length < 7) continue;
+    const uname = parts[0];
+    const uid = Number(parts[2]);
+    if (!Number.isInteger(uid) || uid < 1000 || uid >= 65534) continue;
+    if (reserved.has(uname.toLowerCase()) || BASE_OS_USERS.has(uname.toLowerCase())) continue;
+    found.push(uname);
+  }
+  return found.sort();
+}
+
+function inspectLinuxUsers(passwdPath = '/etc/passwd') {
+  try {
+    return parseEtcPasswdVpnUsers(fs.readFileSync(passwdPath, 'utf8'));
+  } catch (_) {
+    return [];
+  }
+}
+
+const multiloginLocks = new Map();
+function setMultiloginLock(username, ttlMs = 5 * 60 * 1000, now = Date.now()) {
+  if (!username) return;
+  multiloginLocks.set(String(username).toLowerCase(), now + ttlMs);
+}
+function isMultiloginLocked(username, now = Date.now()) {
+  if (!username) return false;
+  const key = String(username).toLowerCase();
+  const until = multiloginLocks.get(key);
+  if (!until) return false;
+  if (until <= now) {
+    multiloginLocks.delete(key);
+    return false;
+  }
+  return true;
+}
+function clearMultiloginLock(username) {
+  if (username) multiloginLocks.delete(String(username).toLowerCase());
+}
+
+function internalError(res, tag, err) {
+  const code = 'ERR-' + crypto.randomBytes(2).toString('hex').toUpperCase();
+  console.error(`[${tag}] ${code}:`, err && err.message ? err.message : err);
+  return res.status(500).json({ error: 'Error interno del servidor.', code });
+}
+
 function linuxName(name) {
   if (typeof name !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$/.test(name) || reserved.has(name.toLowerCase())) throw Error('Nombre de cuenta Linux inválido.');
   return name;
@@ -22,18 +168,36 @@ function validateAccount(body) {
     ? body.alias.trim() 
     : (typeof body.client_name === 'string' && body.client_name.trim() ? body.client_name.trim() : (typeof body.username === 'string' ? body.username.trim() : null));
 
-  const username = hwid ? linuxName(hwid) : linuxName(body.username);
+  const username = hwid ? (hwid.length > 32 ? deriveHwidUsername(hwid) : linuxName(hwid)) : linuxName(body.username);
   const nativeName = username;
-  const password = hwid ? hwid : body.password;
+  const password = body.pass_sha512 ? body.pass_sha512 : (hwid ? hwid : body.password);
 
   if (typeof password !== 'string' || !password || password.length > 256 || /[\r\n\0:]/.test(password)) throw Error('Contraseña inválida.');
-  if (typeof body.expiration_date !== 'string' || !/^\d{4}-\d{2}-\d{2}(T.*)?$/.test(body.expiration_date)) throw Error('Fecha inválida.');
-  const date = body.expiration_date.slice(0, 10), timestamp = Date.parse(body.expiration_date.length === 10 ? date + 'T00:00:00Z' : body.expiration_date);
-  if (!Number.isFinite(timestamp) || new Date(Date.parse(date + 'T00:00:00Z')).toISOString().slice(0, 10) !== date || timestamp <= Date.now()) throw Error('El vencimiento debe ser una fecha futura válida.');
+  let timestamp;
+  if (body.expires_at_ms !== undefined && body.expires_at_ms !== null && Number.isFinite(Number(body.expires_at_ms))) {
+    timestamp = Number(body.expires_at_ms);
+    if (timestamp <= Date.now()) throw Error('El vencimiento debe ser una fecha futura válida.');
+  } else {
+    if (typeof body.expiration_date !== 'string' || !/^\d{4}-\d{2}-\d{2}(T.*)?$/.test(body.expiration_date)) throw Error('Fecha inválida.');
+    const date = body.expiration_date.slice(0, 10);
+    timestamp = Date.parse(body.expiration_date.length === 10 ? date + 'T00:00:00Z' : body.expiration_date);
+    if (!Number.isFinite(timestamp) || new Date(Date.parse(date + 'T00:00:00Z')).toISOString().slice(0, 10) !== date || timestamp <= Date.now()) throw Error('El vencimiento debe ser una fecha futura válida.');
+  }
   const connections = body.max_connections === undefined ? 1 : Number(body.max_connections);
   if (!Number.isInteger(connections) || connections < 1 || connections > 100) throw Error('El límite de conexiones debe estar entre 1 y 100.');
 
-  return { username, nativeName, password, date: new Date(Math.ceil(timestamp / 86400000) * 86400000).toISOString().slice(0, 10), expiresAt: new Date(timestamp).toISOString(), connections, hwid, alias: alias || username };
+  return {
+    username,
+    nativeName,
+    password,
+    isHashed: isSha512Crypt(password),
+    date: computeChageDate(timestamp),
+    expiresAt: new Date(timestamp).toISOString(),
+    expiresAtMs: timestamp,
+    connections,
+    hwid,
+    alias: alias || username
+  };
 }
 function hashPassword(value) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -120,6 +284,7 @@ function sessionPids(psOutput) {
 }
 function createTrafficCollector(options = {}) {
   const lastByPid = new Map();
+  const telemetryDeltas = new Map();
   const listFn = options.listSessions || (async () => sessionPids(await run('ps', ['-eo', 'user:32,pid,etimes,args'])));
   const readIoFn = options.readProcIo || (pid => {
     try { return fs.readFileSync(`/proc/${pid}/io`, 'utf8'); } catch (_) { return ''; }
@@ -133,7 +298,9 @@ function createTrafficCollector(options = {}) {
       const current = parseProcIoBytes(readIoFn(item.pid));
       const prev = lastByPid.get(item.pid) || 0;
       if (current > prev) {
-        deltas.set(item.user, (deltas.get(item.user) || 0) + (current - prev));
+        const diff = current - prev;
+        deltas.set(item.user, (deltas.get(item.user) || 0) + diff);
+        telemetryDeltas.set(item.user, (telemetryDeltas.get(item.user) || 0) + diff);
       }
       lastByPid.set(item.pid, current);
     }
@@ -154,7 +321,15 @@ function createTrafficCollector(options = {}) {
     }
     return updated;
   }
-  return { sampleDeltas, flushToDb };
+  function drainTelemetryDeltas() {
+    const out = {};
+    for (const [uname, bytes] of telemetryDeltas.entries()) {
+      if (bytes > 0) out[uname] = bytes;
+    }
+    telemetryDeltas.clear();
+    return out;
+  }
+  return { sampleDeltas, flushToDb, drainTelemetryDeltas };
 }
 function allSessions(psOutput) {
   const map = new Map();
@@ -233,7 +408,8 @@ function validateUserPatch(body, existingUser, now = Date.now()) {
     }
     if (!Number.isFinite(targetMs)) throw Error('Fecha inválida.');
     patch.expiresAt = new Date(targetMs).toISOString();
-    patch.chageDate = new Date(Math.ceil(targetMs / 86400000) * 86400000).toISOString().slice(0, 10);
+    patch.expiresAtMs = targetMs;
+    patch.chageDate = computeChageDate(targetMs, now);
     patch.isFuture = targetMs > now;
   }
   if (body.reset_traffic === true) {
@@ -295,4 +471,15 @@ function getHostTelemetry() {
     ram_percent: ramPercent
   };
 }
-module.exports = { linuxName, validateAccount, hashPassword, verifyPassword, sessionSecret, run, sessions, formatTrafficBytes, parseProcIoBytes, sessionPids, createTrafficCollector, allSessions, createRateLimiter, validateUserPatch, getHostTelemetry, parseDataLimitBytes, formatDataLimit };
+module.exports = {
+  linuxName, validateAccount, hashPassword, verifyPassword, sessionSecret, run,
+  sessions, formatTrafficBytes, parseProcIoBytes, sessionPids, createTrafficCollector,
+  allSessions, createRateLimiter, validateUserPatch, getHostTelemetry,
+  parseDataLimitBytes, formatDataLimit,
+  getOperatingMode, deriveHwidUsername, isSha512Crypt, computeChageDate,
+  createLinuxMutex, linuxMutex, safeEqualStr,
+  proxyIpSecret, signProxyClientIp, verifyProxyClientIp, verifyHmacRequest,
+  computeStateHash, parseEtcPasswdVpnUsers, inspectLinuxUsers,
+  setMultiloginLock, isMultiloginLocked, clearMultiloginLock, internalError,
+  RESERVED_USERS: reserved, BASE_OS_USERS
+};

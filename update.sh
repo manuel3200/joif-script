@@ -36,11 +36,45 @@ if [ "$SUCCESS" = "1" ]; then
     rm -f /usr/local/bin/menu /bin/menu
     ln -sf /root/joif-core/menu.sh /usr/bin/menu
     ln -sf /root/joif-core/update.sh /usr/bin/joif-update
+    ln -sf /root/joif-core/update.sh /usr/local/bin/joif-update
     ln -sf /root/joif-core/modules/system/network_tuning.sh /usr/bin/joif-bbr
     ln -sf /root/joif-core/modules/system/network_tuning.sh /usr/bin/bbr
     ln -sf /root/joif-core/modules/network/smartdns_client.sh /usr/local/bin/joif-smartdns
     ln -sf /root/joif-core/modules/network/firewall_manager.sh /usr/local/bin/joif-firewall
     hash -r
+
+    # Instalar dependencias nuevas de Node (ej. ws para Auspex Sync) si faltan
+    if [ ! -d /root/joif-core/node_modules/ws ] && command -v npm >/dev/null 2>&1; then
+        echo -e " \033[1;33m[*] Instalando dependencias Node actualizadas...\033[0m"
+        npm --prefix /root/joif-core install --omit=dev --no-audit --no-fund >/dev/null 2>&1 || true
+    fi
+
+    # Asegurar hardening SSH (validado con sshd -t + rollback) y límites PAM nproc
+    mkdir -p /etc/ssh/sshd_config.d /run/sshd /etc/security/limits.d
+    chmod 0755 /run/sshd
+    HARDEN_CONF="/etc/ssh/sshd_config.d/90-joif-hardening.conf"
+    if [ ! -f "$HARDEN_CONF" ]; then
+        cat << 'EOF' > "$HARDEN_CONF"
+GatewayPorts no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitUserRC no
+EOF
+        if sshd -t 2>/dev/null; then
+            systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+        else
+            rm -f "$HARDEN_CONF"
+        fi
+    fi
+    if [ ! -f /etc/security/limits.d/99-joif-vpn.conf ]; then
+        cat << 'EOF' > /etc/security/limits.d/99-joif-vpn.conf
+* soft nproc 32
+* hard nproc 64
+root soft nproc unlimited
+root hard nproc unlimited
+EOF
+    fi
 
     # Limpiar servicio duplicado heredado si existía
     if systemctl list-unit-files 2>/dev/null | grep -q '^joif-api\.service'; then

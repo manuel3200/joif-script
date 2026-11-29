@@ -167,6 +167,111 @@ EOF
     fi
 }
 
+configurar_auspex_sync() {
+    local env_file="/root/joif-core/.env"
+    touch "$env_file"
+    chmod 600 "$env_file" 2>/dev/null || true
+
+    local cur_url cur_stb cur_id cur_tok
+    cur_url=$(grep -m1 '^AUSPEX_SYNC_URL=' "$env_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
+    cur_stb=$(grep -m1 '^AUSPEX_STANDBY_URL=' "$env_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
+    cur_id=$(grep -m1 '^AUSPEX_SERVER_ID=' "$env_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
+    cur_tok=$(grep -m1 '^AUSPEX_NODE_TOKEN=' "$env_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
+
+    ui_title "CONECTAR NODO A AUSPEX SYNC (MODO MANAGED)"
+    if [ -n "$cur_url" ] && [ -n "$cur_tok" ]; then
+        echo -e "  ${white}Modo actual :${plain} ${green}MANAGED (Auspex Sync)${plain}"
+        echo -e "  ${white}Servidor ID :${plain} ${cyan}${cur_id:-$(hostname)}${plain}"
+        echo -e "  ${white}Hub WSS     :${plain} ${cyan}${cur_url}${plain}"
+        [ -n "$cur_stb" ] && echo -e "  ${white}Standby WSS :${plain} ${cyan}${cur_stb}${plain}"
+    else
+        echo -e "  ${white}Modo actual :${plain} ${yellow}STANDALONE (Autónomo)${plain}"
+    fi
+    ui_subline
+    echo -e "  ${green}[1]${plain} Configurar / Activar conexión a Auspex Sync (MANAGED)"
+    echo -e "  ${yellow}[2]${plain} Desvincular y volver a modo STANDALONE"
+    echo -e "  ${white}[0]${plain} Volver"
+    ui_line
+    read -r -p "$(echo -e "${white}Selecciona una opción: ${plain}")" opt_ax
+
+    case "$opt_ax" in
+        1)
+            local def_url="${cur_url:-wss://sync.joif.net/ws/node}"
+            local def_stb="${cur_stb:-wss://sync-stb.joif.net/ws/node}"
+            local def_id="${cur_id:-$(hostname)}"
+            echo ""
+            read -r -p "$(echo -e "  ${green}► AUSPEX_SYNC_URL [${def_url}]: ${plain}")" in_url
+            in_url="${in_url:-$def_url}"
+            read -r -p "$(echo -e "  ${green}► AUSPEX_STANDBY_URL [${def_stb}]: ${plain}")" in_stb
+            in_stb="${in_stb:-$def_stb}"
+            read -r -p "$(echo -e "  ${green}► AUSPEX_SERVER_ID [${def_id}]: ${plain}")" in_id
+            in_id="${in_id:-$def_id}"
+            read -r -p "$(echo -e "  ${green}► AUSPEX_NODE_TOKEN [${cur_tok:+configurado}]: ${plain}")" in_tok
+            in_tok="${in_tok:-$cur_tok}"
+
+            in_url=$(echo "$in_url" | tr -d '[:space:]')
+            in_stb=$(echo "$in_stb" | tr -d '[:space:]')
+            in_id=$(echo "$in_id" | tr -d '[:space:]')
+            in_tok=$(echo "$in_tok" | tr -d '[:space:]')
+
+            if [ -z "$in_url" ] || [ -z "$in_tok" ] || [ -z "$in_id" ]; then
+                echo -e "\n  ${red}✖ URL, SERVER_ID y NODE_TOKEN son obligatorios.${plain}"
+                pause; return 1
+            fi
+
+            sed -i '/^AUSPEX_SYNC_URL=/d;/^AUSPEX_STANDBY_URL=/d;/^AUSPEX_SERVER_ID=/d;/^AUSPEX_NODE_TOKEN=/d' "$env_file"
+            {
+                echo "AUSPEX_SYNC_URL=${in_url}"
+                [ -n "$in_stb" ] && echo "AUSPEX_STANDBY_URL=${in_stb}"
+                echo "AUSPEX_SERVER_ID=${in_id}"
+                echo "AUSPEX_NODE_TOKEN=${in_tok}"
+            } >> "$env_file"
+            chmod 600 "$env_file"
+
+            # Aplicar firewall Anti-SSRF + SPAM + Torrent y reiniciar joif + joif-proxy
+            bash /root/joif-core/modules/network/firewall_manager.sh --enable-default >/dev/null 2>&1 || true
+            systemctl restart joif joif-proxy 2>/dev/null || true
+            echo -e "\n  ${green}✔ Nodo pasado a modo MANAGED (${in_id} -> ${in_url}).${plain}"
+            echo -e "  ${gray}Puerto 80 bloqueado para /api/* y /panel; solo /check* y /health habilitados.${plain}"
+            pause
+            ;;
+        2)
+            sed -i '/^AUSPEX_SYNC_URL=/d;/^AUSPEX_STANDBY_URL=/d;/^AUSPEX_SERVER_ID=/d;/^AUSPEX_NODE_TOKEN=/d' "$env_file"
+            systemctl restart joif joif-proxy 2>/dev/null || true
+            echo -e "\n  ${yellow}● Nodo restaurado a modo STANDALONE autónomo.${plain}"
+            pause
+            ;;
+        *) return 0 ;;
+    esac
+}
+
+menu_vinculacion() {
+    if [ -n "${1:-}" ] || [ -n "${2:-}" ]; then
+        ejecutar_autolink "$@"
+        return $?
+    fi
+    while true; do
+        draw_header
+        local mode_lbl="${yellow}[STANDALONE]${plain}"
+        if grep -q '^AUSPEX_SYNC_URL=.' /root/joif-core/.env 2>/dev/null && grep -q '^AUSPEX_NODE_TOKEN=.' /root/joif-core/.env 2>/dev/null; then
+            mode_lbl="${green}[MANAGED: AUSPEX]${plain}"
+        fi
+        echo -e "  ${yellow}VINCULACIÓN CENTRALIZADA ${mode_lbl}${plain}"
+        ui_subline
+        echo -e "  ${green}[1]${plain} Conectar a Auspex Sync (WSS Oracle NoSQL / Modo MANAGED)"
+        echo -e "  ${green}[2]${plain} Auto-Link clásico con Portal Web REST"
+        echo -e "  ${red}[0]${plain} Volver al menú principal"
+        ui_line
+        read -r -p "$(echo -e "${white}Selecciona una opción: ${plain}")" opt_v
+        case "$opt_v" in
+            1) configurar_auspex_sync ;;
+            2) ejecutar_autolink ;;
+            0|00|"") break ;;
+            *) echo -e "  ${red}Opción inválida.${plain}"; sleep 1 ;;
+        esac
+    done
+}
+
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-    ejecutar_autolink "$@"
+    menu_vinculacion "$@"
 fi
