@@ -222,7 +222,19 @@ function createAuspexClient({
 
   async function removeLinuxUser(uname) {
     try { await runSys('sudo', ['-n', 'pkill', '-KILL', '-u', uname]); } catch (e) { if (e.exitCode !== 1) throw e; }
-    try { await runSys('sudo', ['-n', 'userdel', '-f', '--', uname]); } catch (e) { if (e.exitCode !== 6) throw e; }
+    try {
+      await runSys('sudo', ['-n', 'userdel', '-f', '--', uname]);
+    } catch (e) {
+      if (e.exitCode === 6) return;
+      // Exit code 8: proceso aún cerrando tras pkill; esperar brevemente y reintentar 1 vez
+      if (e.exitCode === 8) {
+        await new Promise((r) => setTimeout(r, 80));
+        try { await runSys('sudo', ['-n', 'pkill', '-KILL', '-u', uname]); } catch (_) {}
+        try { await runSys('sudo', ['-n', 'userdel', '-f', '--', uname]); } catch (e2) { if (e2.exitCode !== 6) throw e2; }
+        return;
+      }
+      throw e;
+    }
   }
 
   async function applySyncSnapshot(msg) {
@@ -248,8 +260,13 @@ function createAuspexClient({
         // 1. Eliminar usuarios locales que no están en el snapshot (sobrescribe cambios manuales)
         for (const localUser of existingLinux) {
           if (!activeLowerSet.has(localUser.toLowerCase())) {
-            await removeLinuxUser(localUser);
-            existingSet.delete(localUser.toLowerCase());
+            try {
+              await removeLinuxUser(localUser);
+              existingSet.delete(localUser.toLowerCase());
+            } catch (delErr) {
+              const detail = delErr.stderrDetail || delErr.message || delErr;
+              console.error(`[AUSPEX] No se pudo eliminar usuario residual ${localUser} (exit=${delErr.exitCode ?? '?'}):`, detail);
+            }
           }
         }
 

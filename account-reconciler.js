@@ -13,6 +13,22 @@ function resolveExpiresAtMs(account) {
   return Date.parse(account.expiration_date);
 }
 
+async function removeLinuxAccount(system, name) {
+  try { await system('sudo', ['-n', 'pkill', '-KILL', '-u', name]); } catch (e) { if (e.exitCode !== 1) throw e; }
+  try {
+    await system('sudo', ['-n', 'userdel', '-f', '--', name]);
+  } catch (e) {
+    if (e.exitCode === 6) return;
+    if (e.exitCode === 8) {
+      await new Promise((r) => setTimeout(r, 80));
+      try { await system('sudo', ['-n', 'pkill', '-KILL', '-u', name]); } catch (_) {}
+      try { await system('sudo', ['-n', 'userdel', '-f', '--', name]); } catch (e2) { if (e2.exitCode !== 6) throw e2; }
+      return;
+    }
+    throw e;
+  }
+}
+
 async function reconcileAccounts(db, system = security.run, now = Date.now()) {
   const { rows } = await db.query(
     'SELECT id, username, hwid, alias, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, status, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes FROM users'
@@ -44,8 +60,7 @@ async function reconcileAccounts(db, system = security.run, now = Date.now()) {
       if (isDateExpired) {
         // Corte exacto al segundo + eliminación de Linux para no acumular cuentas muertas en /etc/passwd
         await withMutex(async () => {
-          try { await system('sudo', ['-n', 'pkill', '-KILL', '-u', name]); } catch (e) { if (e.exitCode !== 1) throw e; }
-          try { await system('sudo', ['-n', 'userdel', '-f', '--', name]); } catch (e) { if (e.exitCode !== 6) throw e; }
+          await removeLinuxAccount(system, name);
         });
         if (account.status === 'active') {
           await db.query('UPDATE users SET status = ? WHERE id = ?', ['expired', account.id]);
@@ -83,8 +98,7 @@ async function purgeExpiredDemos(db, system = security.run, now = Date.now(), gr
       const name = security.linuxName(account.username);
       if (process.platform === 'linux' || system !== security.run) {
         await withMutex(async () => {
-          try { await system('sudo', ['-n', 'pkill', '-KILL', '-u', name]); } catch (e) { if (e.exitCode !== 1) throw e; }
-          try { await system('sudo', ['-n', 'userdel', '-f', '--', name]); } catch (e) { if (e.exitCode !== 6) throw e; }
+          await removeLinuxAccount(system, name);
         });
       }
       await db.query('DELETE FROM users WHERE id = ?', [account.id]);

@@ -388,3 +388,68 @@ test('auspex-client WSS end-to-end: SYNC_SNAPSHOT (chpasswd -e), state_hash matc
   assert.equal(tel.online_connections, 1);
   assert.equal(tel.state_hash, expectedHash);
 });
+
+test('SYNC_SNAPSHOT continúa creando cuentas activas aunque falle userdel en un usuario residual', async () => {
+  const dbUsers = new Map();
+  const configMap = new Map();
+  const db = {
+    async getConfig(k, def) { return configMap.has(k) ? configMap.get(k) : def; },
+    async setConfig(k, v) { configMap.set(k, String(v)); },
+    async query(sql, params = []) {
+      const s = sql.trim();
+      if (s.startsWith('SELECT id, username')) return { rows: [...dbUsers.values()], rowCount: dbUsers.size };
+      if (s.startsWith('SELECT id FROM users')) return { rows: [], rowCount: 0 };
+      if (s.startsWith('INSERT INTO users')) {
+        dbUsers.set(String(params[0]).toLowerCase(), { id: dbUsers.size + 1, username: params[0] });
+        return { rowCount: 1, lastID: dbUsers.size };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+  };
+  const created = new Set();
+  const linuxUsers = new Set(['STUCK_RESIDUAL', 'OLD_OK']);
+
+  const client = createAuspexClient({
+    db,
+    env: { AUSPEX_SYNC_URL: 'ws://127.0.0.1:9', AUSPEX_NODE_TOKEN: 'tok', AUSPEX_SERVER_ID: 'vip-br-01' },
+    readLinuxUsers: () => [...linuxUsers],
+    system: async (cmd, args) => {
+      if (cmd === 'sudo' && args.includes('userdel')) {
+        const target = args[args.length - 1];
+        if (target === 'STUCK_RESIDUAL') {
+          const err = new Error('userdel failed');
+          err.exitCode = 12;
+          throw err;
+        }
+        linuxUsers.delete(target);
+      }
+      if (cmd === 'sudo' && args.includes('useradd')) {
+        const target = args[args.length - 1];
+        created.add(target);
+        linuxUsers.add(target);
+      }
+      return '';
+    },
+    nowFn: () => 1700000000000
+  });
+
+  const res = await client.handleMessage(JSON.stringify({
+    type: 'SYNC_SNAPSHOT',
+    leader_epoch: 1,
+    server_time_ms: 1700000000000,
+    sync_seq: 194,
+    users: [
+      {
+        username: 'cliente_vip',
+        pass_sha512: SAMPLE_SHA512,
+        expires_at_ms: 1700086400000,
+        max_connections: 1,
+        status: 'active'
+      }
+    ]
+  }));
+
+  assert.equal(res.ok, true);
+  assert.equal(linuxUsers.has('OLD_OK'), false);
+  assert.equal(created.has('cliente_vip'), true);
+});

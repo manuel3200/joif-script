@@ -224,7 +224,7 @@ function run(file, args, input = '') {
     let output = '', error = ''; const timeout = setTimeout(() => child.kill(), 15000);
     child.stdout.on('data', d => { output += d; }); child.stderr.on('data', d => { error += d; });
     child.on('error', e => { clearTimeout(timeout); reject(e); });
-    child.on('close', code => { clearTimeout(timeout); if (code === 0) resolve(output); else { const error = Error('No se pudo completar la operación del sistema.'); error.exitCode = code; reject(error); } });
+    child.on('close', code => { clearTimeout(timeout); if (code === 0) resolve(output); else { const err = Error('No se pudo completar la operación del sistema.'); err.exitCode = code; err.stderrDetail = String(error || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 200); reject(err); } });
     child.stdin.on('error', () => {}); child.stdin.end(input);
   });
 }
