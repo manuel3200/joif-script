@@ -732,3 +732,221 @@ test('SYNC_SNAPSHOT continúa creando cuentas activas aunque falle userdel en un
   assert.equal(linuxUsers.has('OLD_OK'), false);
   assert.equal(created.has('cliente_vip'), true);
 });
+
+test('SYNC_SNAPSHOT autoritativo actualiza lastSyncSeq hacia abajo (292 -> 1), persiste en SQLite y permite SYNC_DELTA UPSERT con sync_seq 2', async (t) => {
+  const fixedNow = 1700000000000;
+  const futureMs = fixedNow + 86400000;
+  const dbUsers = new Map();
+  const configMap = new Map([
+    ['auspex_leader_epoch', '5'],
+    ['auspex_sync_seq', '292']
+  ]);
+
+  const db = {
+    async getConfig(k, def) { return configMap.has(k) ? configMap.get(k) : def; },
+    async setConfig(k, v) { configMap.set(k, String(v)); },
+    async query(sql, params = []) {
+      const s = sql.trim();
+      if (s.startsWith('SELECT id, username, COALESCE(bytes_used')) {
+        return { rows: [...dbUsers.values()], rowCount: dbUsers.size };
+      }
+      if (s.startsWith('SELECT id, user_id, COALESCE(entity_version')) {
+        const u = dbUsers.get(String(params[0]).toLowerCase());
+        return u ? { rows: [u], rowCount: 1 } : { rows: [], rowCount: 0 };
+      }
+      if (s.startsWith('SELECT username, expiration_date')) {
+        return { rows: [...dbUsers.values()], rowCount: dbUsers.size };
+      }
+      if (s.startsWith('DELETE FROM users WHERE id')) {
+        for (const [k, v] of dbUsers.entries()) if (v.id === params[0]) dbUsers.delete(k);
+        return { rowCount: 1 };
+      }
+      if (s.startsWith('INSERT INTO users')) {
+        const [username, password, hwid, alias, expiration_date, expires_at_ms, max_connections, data_limit_bytes, user_id, entity_version, tier, status] = params;
+        dbUsers.set(username.toLowerCase(), {
+          id: dbUsers.size + 1, username, password, hwid, alias,
+          expiration_date, expires_at_ms, max_connections, data_limit_bytes,
+          user_id, entity_version, tier, status, bytes_used: 0
+        });
+        return { rowCount: 1, lastID: dbUsers.size };
+      }
+      if (s.startsWith('UPDATE users SET password')) {
+        const id = params[params.length - 1];
+        for (const v of dbUsers.values()) {
+          if (v.id === id) {
+            v.password = params[0]; v.hwid = params[1]; v.expiration_date = params[2];
+            v.expires_at_ms = params[3]; v.max_connections = params[4]; v.data_limit_bytes = params[5];
+            v.user_id = params[6]; v.entity_version = params[7]; v.tier = params[8]; v.status = params[9];
+          }
+        }
+        return { rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+  };
+
+  class StubWs {
+    constructor() { this.readyState = 1; }
+    on() {}
+    send() {}
+    close() { this.readyState = 3; }
+  }
+
+  const client = createAuspexClient({
+    db,
+    env: { AUSPEX_SYNC_URL: 'ws://127.0.0.1:1', AUSPEX_NODE_TOKEN: 'tok-seq', AUSPEX_SERVER_ID: 'vip-cl-01' },
+    WebSocketCtor: StubWs,
+    readLinuxUsers: () => [],
+    system: async () => '',
+    nowFn: () => fixedNow
+  });
+  t.after(() => client.stop());
+
+  await client.start();
+  assert.equal(client.getState().lastLeaderEpoch, 5);
+  assert.equal(client.getState().lastSyncSeq, 292);
+
+  // 1. SYNC_SNAPSHOT autoritativo del líder actual con sync_seq menor (1 < 292) resetea lastSyncSeq y persiste
+  const snapRes = await client.handleMessage(JSON.stringify({
+    type: 'SYNC_SNAPSHOT',
+    leader_epoch: 5,
+    server_time_ms: fixedNow,
+    sync_seq: 1,
+    users: []
+  }));
+  assert.equal(snapRes.ok, true);
+  assert.equal(client.getState().lastSyncSeq, 1);
+  assert.equal(configMap.get('auspex_sync_seq'), '1');
+
+  // 2. SYNC_DELTA UPSERT posterior con sync_seq: 2 se aplica limpiamente (NO STALE_SYNC_SEQ)
+  const deltaRes = await client.handleMessage(JSON.stringify({
+    type: 'SYNC_DELTA',
+    action: 'UPSERT',
+    event_id: 'evt-after-restart-2',
+    leader_epoch: 5,
+    server_time_ms: fixedNow,
+    sync_seq: 2,
+    user: {
+      user_id: 'vip:seat_restart_1',
+      username: 'v_abcdef0123456789abcdef01',
+      pass_sha512: SAMPLE_SHA512,
+      tier: 'VIP',
+      entity_version: 1,
+      expires_at_ms: futureMs,
+      max_connections: 1,
+      status: 'active'
+    }
+  }));
+  assert.equal(deltaRes.ok, true);
+  assert.equal(deltaRes.handled, 'SYNC_DELTA');
+  assert.equal(client.getState().lastSyncSeq, 2);
+  assert.equal(configMap.get('auspex_sync_seq'), '2');
+  assert.equal(dbUsers.has('v_abcdef0123456789abcdef01'), true);
+
+  // 3. Un aumento de leader_epoch (5 -> 6) también resetea lastSyncSeq a 0 antes de aplicar SYNC_DELTA sync_seq: 1
+  const newEpochDelta = await client.handleMessage(JSON.stringify({
+    type: 'SYNC_DELTA',
+    action: 'UPSERT',
+    event_id: 'evt-new-epoch-1',
+    leader_epoch: 6,
+    server_time_ms: fixedNow,
+    sync_seq: 1,
+    user: {
+      user_id: 'vip:seat_restart_1',
+      username: 'v_abcdef0123456789abcdef01',
+      pass_sha512: SAMPLE_SHA512,
+      tier: 'VIP',
+      entity_version: 2,
+      expires_at_ms: futureMs,
+      max_connections: 2,
+      status: 'active'
+    }
+  }));
+  assert.equal(newEpochDelta.ok, true);
+  assert.equal(client.getState().lastLeaderEpoch, 6);
+  assert.equal(client.getState().lastSyncSeq, 1);
+  assert.equal(configMap.get('auspex_leader_epoch'), '6');
+  assert.equal(configMap.get('auspex_sync_seq'), '1');
+});
+
+test('SYNC_DELTA DELETE ignora pkill exitCode 2 (usuario inexistente en /etc/passwd) y completa con ok: true y SYNC_ACK applied: true', async (t) => {
+  const fixedNow = 1700000000000;
+  const dbUsers = new Map([[
+    'v_ghost0123456789abcdef01',
+    { id: 1, username: 'v_ghost0123456789abcdef01', user_id: 'vip:ghost', entity_version: 2, status: 'active' }
+  ]]);
+  const configMap = new Map();
+  const sentMessages = [];
+
+  const db = {
+    async getConfig(k, def) { return configMap.has(k) ? configMap.get(k) : def; },
+    async setConfig(k, v) { configMap.set(k, String(v)); },
+    async query(sql, params = []) {
+      const s = sql.trim();
+      if (s.startsWith('SELECT id, user_id, COALESCE(entity_version')) {
+        const u = dbUsers.get(String(params[0]).toLowerCase());
+        return u ? { rows: [u], rowCount: 1 } : { rows: [], rowCount: 0 };
+      }
+      if (s.startsWith('DELETE FROM users WHERE username')) {
+        dbUsers.delete(String(params[0]).toLowerCase());
+        return { rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+  };
+
+  class CaptureWs {
+    constructor() { this.readyState = 1; }
+    on() {}
+    send(raw) { sentMessages.push(JSON.parse(raw)); }
+    close() { this.readyState = 3; }
+  }
+
+  const client = createAuspexClient({
+    db,
+    env: { AUSPEX_SYNC_URL: 'ws://127.0.0.1:1', AUSPEX_NODE_TOKEN: 'tok-del', AUSPEX_SERVER_ID: 'vip-cl-01' },
+    WebSocketCtor: CaptureWs,
+    readLinuxUsers: () => [],
+    system: async (cmd, args) => {
+      if (cmd === 'sudo' && args.includes('pkill')) {
+        const err = new Error('pkill: invalid user name');
+        err.exitCode = 2;
+        throw err;
+      }
+      if (cmd === 'sudo' && args.includes('userdel')) {
+        const err = new Error('userdel: user does not exist');
+        err.exitCode = 6;
+        throw err;
+      }
+      return '';
+    },
+    nowFn: () => fixedNow
+  });
+  t.after(() => client.stop());
+
+  await client.start();
+
+  const res = await client.handleMessage(JSON.stringify({
+    type: 'SYNC_DELTA',
+    action: 'DELETE',
+    event_id: 'evt-del-ghost-pkill2',
+    leader_epoch: 2,
+    server_time_ms: fixedNow,
+    sync_seq: 3,
+    user: {
+      user_id: 'vip:ghost',
+      username: 'v_ghost0123456789abcdef01',
+      entity_version: 3,
+      status: 'DELETED'
+    }
+  }));
+
+  assert.equal(res.ok, true);
+  assert.equal(res.handled, 'SYNC_DELTA');
+  assert.equal(dbUsers.has('v_ghost0123456789abcdef01'), false);
+
+  const ack = sentMessages.find((m) => m.type === 'SYNC_ACK' && m.event_id === 'evt-del-ghost-pkill2');
+  assert.ok(ack, 'Debe emitir SYNC_ACK');
+  assert.equal(ack.applied, true);
+  assert.equal(ack.error, undefined);
+});

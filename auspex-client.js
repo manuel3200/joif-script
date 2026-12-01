@@ -191,14 +191,8 @@ function createAuspexClient({
 
   function validateEnvelope(msg) {
     if (!msg || typeof msg !== 'object') return { ok: false, reason: 'INVALID_MSG' };
-    if (typeof msg.leader_epoch === 'number') {
-      if (msg.leader_epoch < lastLeaderEpoch) {
-        return { ok: false, reason: 'STALE_EPOCH' };
-      }
-      if (msg.leader_epoch > lastLeaderEpoch) {
-        lastLeaderEpoch = msg.leader_epoch;
-        persistMeta().catch(() => {});
-      }
+    if (typeof msg.leader_epoch === 'number' && msg.leader_epoch < lastLeaderEpoch) {
+      return { ok: false, reason: 'STALE_EPOCH' };
     }
     if (typeof msg.server_time_ms === 'number') {
       const skew = Math.abs(nowFn() - msg.server_time_ms);
@@ -206,6 +200,11 @@ function createAuspexClient({
         console.error(`[AUSPEX] Desfase de reloj excede ±${Math.round(clockSkewMaxMs / 1000)}s (${Math.round(skew / 1000)}s). Mensaje rechazado.`);
         return { ok: false, reason: 'CLOCK_SKEW' };
       }
+    }
+    if (typeof msg.leader_epoch === 'number' && msg.leader_epoch > lastLeaderEpoch) {
+      lastLeaderEpoch = msg.leader_epoch;
+      lastSyncSeq = 0;
+      persistMeta().catch(() => {});
     }
     return { ok: true };
   }
@@ -439,7 +438,7 @@ function createAuspexClient({
   }
 
   async function removeLinuxUser(uname) {
-    try { await runSys('sudo', ['-n', 'pkill', '-KILL', '-u', uname]); } catch (e) { if (e.exitCode !== 1) throw e; }
+    try { await runSys('sudo', ['-n', 'pkill', '-KILL', '-u', uname]); } catch (e) { if (e.exitCode !== 1 && e.exitCode !== 2) throw e; }
     try {
       await runSys('sudo', ['-n', 'userdel', '-f', '--', uname]);
     } catch (e) {
@@ -539,10 +538,11 @@ function createAuspexClient({
       }
     });
 
-    if (typeof msg.sync_seq === 'number' && msg.sync_seq >= lastSyncSeq) {
+    if (typeof msg.sync_seq === 'number' && Number.isFinite(msg.sync_seq) && msg.sync_seq >= 0) {
       lastSyncSeq = msg.sync_seq;
     }
     await persistTombstones();
+    await persistMeta();
     await refreshLease(now);
     await sendHeartbeat();
   }
@@ -671,7 +671,7 @@ function createAuspexClient({
           try { await runSys('sudo', ['-n', 'kill', '-9', String(targetPid)]); } catch (_) {}
         }
       } else if (reason === 'BANNED' || reason === 'REVOKED' || !keepOldest || maxConn === 0) {
-        try { await runSys('sudo', ['-n', 'pkill', '-KILL', '-u', uname]); } catch (e) { if (e.exitCode !== 1) throw e; }
+        try { await runSys('sudo', ['-n', 'pkill', '-KILL', '-u', uname]); } catch (e) { if (e.exitCode !== 1 && e.exitCode !== 2) throw e; }
       } else {
         const sortedOldestFirst = [...userSessions].sort((a, b) => b.etimes - a.etimes);
         for (const victim of sortedOldestFirst.slice(maxConn)) {

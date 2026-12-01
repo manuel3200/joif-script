@@ -14,7 +14,7 @@ function resolveExpiresAtMs(account) {
 }
 
 async function removeLinuxAccount(system, name) {
-  try { await system('sudo', ['-n', 'pkill', '-KILL', '-u', name]); } catch (e) { if (e.exitCode !== 1) throw e; }
+  try { await system('sudo', ['-n', 'pkill', '-KILL', '-u', name]); } catch (e) { if (e.exitCode !== 1 && e.exitCode !== 2) throw e; }
   try {
     await system('sudo', ['-n', 'userdel', '-f', '--', name]);
   } catch (e) {
@@ -79,7 +79,7 @@ async function reconcileAccounts(db, system = security.run, now = Date.now()) {
         await withMutex(async () => {
           await system('sudo', ['-n', 'usermod', '-L', '--', name]);
           await system('sudo', ['-n', 'chage', '-E', '0', '--', name]);
-          try { await system('sudo', ['-n', 'pkill', '-KILL', '-u', name]); } catch (e) { if (e.exitCode !== 1) throw e; }
+          try { await system('sudo', ['-n', 'pkill', '-KILL', '-u', name]); } catch (e) { if (e.exitCode !== 1 && e.exitCode !== 2) throw e; }
         });
         if (account.status === 'active' && quotaExceeded) {
           await db.query('UPDATE users SET status = ? WHERE id = ?', ['quota_exhausted', account.id]);
