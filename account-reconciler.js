@@ -31,10 +31,18 @@ async function removeLinuxAccount(system, name) {
 
 async function reconcileAccounts(db, system = security.run, now = Date.now()) {
   const { rows } = await db.query(
-    'SELECT id, username, hwid, alias, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, status, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes FROM users'
+    "SELECT id, username, hwid, alias, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, status, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes, COALESCE(tier, 'VIP') AS tier FROM users"
   );
   const summary = { expired: 0, quota_exhausted: 0, missing: 0, errors: 0 };
   const withMutex = typeof security.linuxMutex === 'function' ? security.linuxMutex : (fn) => fn();
+  let leaseExpired = false;
+  if (typeof db.getConfig === 'function') {
+    try {
+      const leaseExpAt = Number(await db.getConfig('auspex_auth_lease_expires_at', '0'));
+      const leaseFlag = (await db.getConfig('auspex_lease_expired', '0')) === '1';
+      leaseExpired = leaseFlag || (Number.isFinite(leaseExpAt) && leaseExpAt > 0 && leaseExpAt <= now);
+    } catch (_) {}
+  }
 
   for (const account of rows) {
     try {
@@ -67,7 +75,7 @@ async function reconcileAccounts(db, system = security.run, now = Date.now()) {
           summary.expired++;
         }
       } else if (account.status !== 'active' || quotaExceeded) {
-        // Cuenta revocada manualmente o con cuota agotada pero fecha vigente: bloquear sin borrar
+        // Cuenta revocada manualmente o con cuota agotada (ej. FREE en nodo ALL) pero fecha vigente: bloquear sin afectar otras cuentas
         await withMutex(async () => {
           await system('sudo', ['-n', 'usermod', '-L', '--', name]);
           await system('sudo', ['-n', 'chage', '-E', '0', '--', name]);
@@ -77,6 +85,11 @@ async function reconcileAccounts(db, system = security.run, now = Date.now()) {
           await db.query('UPDATE users SET status = ? WHERE id = ?', ['quota_exhausted', account.id]);
           summary.quota_exhausted++;
         }
+      } else if (leaseExpired) {
+        // Lease offline vencido: bloquear únicamente nuevos logins (usermod -L) sin matar sesiones SSH activas
+        await withMutex(async () => {
+          await system('sudo', ['-n', 'usermod', '-L', '--', name]);
+        });
       }
     } catch (_) {
       summary.errors++;

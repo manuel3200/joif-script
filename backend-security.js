@@ -16,6 +16,35 @@ function getOperatingMode(env = process.env) {
   return (url && token) ? 'MANAGED' : 'STANDALONE';
 }
 
+function getMaxOfflineMs(env = process.env) {
+  const raw = env.AUSPEX_MAX_OFFLINE_SEC;
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    const sec = Number(raw);
+    if (Number.isFinite(sec) && sec >= 0) return Math.floor(sec * 1000);
+  }
+  const tier = String(env.AUSPEX_NODE_TIER || 'VIP').trim().toUpperCase();
+  if (tier === 'FREE') return 900 * 1000;
+  if (tier === 'ALL') return 1800 * 1000;
+  return 3600 * 1000;
+}
+
+function tunnelGroupArgs(groupFilePath = '/etc/group') {
+  if (process.platform !== 'linux') return [];
+  try {
+    const content = fs.readFileSync(groupFilePath, 'utf8');
+    if (/^joif_tunnels:/m.test(content)) return ['-g', 'joif_tunnels'];
+  } catch (_) {}
+  return [];
+}
+
+function deriveSeatUsername(seatId) {
+  const clean = String(seatId || '').trim();
+  if (!clean || clean.length > 256) throw Error('Seat ID inválido.');
+  if (/^v_[0-9a-f]{24}$/.test(clean)) return clean;
+  const digest = crypto.createHash('sha256').update(`joif_seat_v1:${clean}`).digest('hex').slice(0, 24);
+  return `v_${digest}`;
+}
+
 function deriveHwidUsername(hwid) {
   const clean = String(hwid || '').trim();
   if (!clean || clean.length > 256) throw Error('HWID inválido.');
@@ -86,7 +115,7 @@ function verifyHmacRequest(secret, timestampSec, rawBody, signature, maxSkewSec 
   return safeEqualStr(String(signature || ''), expected);
 }
 
-// Fórmula exacta compatible 1:1 con auspex-sync/src/crypto-utils.js
+// Fórmula exacta compatible 1:1 con auspex-sync/src/crypto-utils.js (v1 y v2)
 function computeStateHash(secret, activeUsers) {
   const canonical = (Array.isArray(activeUsers) ? activeUsers : [])
     .map((u) => {
@@ -98,6 +127,22 @@ function computeStateHash(secret, activeUsers) {
     .sort()
     .join('\n');
   return 'sha256:' + crypto.createHmac('sha256', String(secret)).update(canonical).digest('hex');
+}
+
+function computeStateHashV2(secret, activeUsers, { syncSeq = 0, leaderEpoch = 0 } = {}) {
+  const header = `v2|${Number(leaderEpoch) || 0}|${Number(syncSeq) || 0}`;
+  const rows = (Array.isArray(activeUsers) ? activeUsers : [])
+    .map((u) => {
+      const exp = Number(u.expires_at_ms ?? u.expires_at ?? (u.expiration_date ? Date.parse(u.expiration_date) : 0)) || 0;
+      const maxC = Number(u.max_connections) || 1;
+      const quota = Number(u.quota_bytes ?? u.data_limit_bytes) || 0;
+      const bindingVer = Number(u.entity_version ?? u?.meta?.binding_version) || 1;
+      return `${u.username}|${exp}|${maxC}|${quota}|${bindingVer}`;
+    })
+    .sort()
+    .join('\n');
+  const canonical = rows ? `${header}\n${rows}` : header;
+  return 'sha256v2:' + crypto.createHmac('sha256', String(secret)).update(canonical).digest('hex');
 }
 
 function parseEtcPasswdVpnUsers(passwdContent) {
@@ -321,15 +366,30 @@ function createTrafficCollector(options = {}) {
     }
     return updated;
   }
-  function drainTelemetryDeltas() {
+  function peekTelemetryDeltas() {
     const out = {};
     for (const [uname, bytes] of telemetryDeltas.entries()) {
       if (bytes > 0) out[uname] = bytes;
     }
+    return out;
+  }
+  function ackTelemetryDeltas(ackedMap) {
+    if (!ackedMap || typeof ackedMap !== 'object') return;
+    for (const [uname, acked] of Object.entries(ackedMap)) {
+      const ackBytes = Number(acked) || 0;
+      if (ackBytes <= 0) continue;
+      const cur = telemetryDeltas.get(uname) || 0;
+      const remaining = cur - ackBytes;
+      if (remaining > 0) telemetryDeltas.set(uname, remaining);
+      else telemetryDeltas.delete(uname);
+    }
+  }
+  function drainTelemetryDeltas() {
+    const out = peekTelemetryDeltas();
     telemetryDeltas.clear();
     return out;
   }
-  return { sampleDeltas, flushToDb, drainTelemetryDeltas };
+  return { sampleDeltas, flushToDb, peekTelemetryDeltas, ackTelemetryDeltas, drainTelemetryDeltas };
 }
 function allSessions(psOutput) {
   const map = new Map();
@@ -476,10 +536,11 @@ module.exports = {
   sessions, formatTrafficBytes, parseProcIoBytes, sessionPids, createTrafficCollector,
   allSessions, createRateLimiter, validateUserPatch, getHostTelemetry,
   parseDataLimitBytes, formatDataLimit,
-  getOperatingMode, deriveHwidUsername, isSha512Crypt, computeChageDate,
+  getOperatingMode, getMaxOfflineMs, tunnelGroupArgs,
+  deriveHwidUsername, deriveSeatUsername, isSha512Crypt, computeChageDate,
   createLinuxMutex, linuxMutex, safeEqualStr,
   proxyIpSecret, signProxyClientIp, verifyProxyClientIp, verifyHmacRequest,
-  computeStateHash, parseEtcPasswdVpnUsers, inspectLinuxUsers,
+  computeStateHash, computeStateHashV2, parseEtcPasswdVpnUsers, inspectLinuxUsers,
   setMultiloginLock, isMultiloginLocked, clearMultiloginLock, internalError,
   RESERVED_USERS: reserved, BASE_OS_USERS
 };

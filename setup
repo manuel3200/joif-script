@@ -164,6 +164,7 @@ for p in 22 80 443 3000 7300; do
 done
 ensure_firewall_port 7300 "udp"
 ensure_firewall_port 7200 "udp"
+getent group joif_tunnels >/dev/null 2>&1 || groupadd -r joif_tunnels 2>/dev/null || true
 bash /root/joif-core/modules/network/firewall_manager.sh --enable-default >/dev/null 2>&1 || true
 persist_firewall
 

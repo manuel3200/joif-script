@@ -17,6 +17,9 @@ const db = new sqlite3.Database(dbPath, (err) => {
     db.run('ALTER TABLE users ADD COLUMN bytes_used INTEGER DEFAULT 0;', () => {});
     db.run('ALTER TABLE users ADD COLUMN data_limit_bytes INTEGER DEFAULT 0;', () => {});
     db.run('ALTER TABLE users ADD COLUMN expires_at_ms INTEGER DEFAULT 0;', () => {});
+    db.run('ALTER TABLE users ADD COLUMN user_id TEXT;', () => {});
+    db.run('ALTER TABLE users ADD COLUMN entity_version INTEGER DEFAULT 1;', () => {});
+    db.run("ALTER TABLE users ADD COLUMN tier TEXT DEFAULT 'VIP';", () => {});
   }
 });
 
@@ -56,6 +59,9 @@ const initDB = async () => {
           max_connections INTEGER DEFAULT 1,
           bytes_used INTEGER DEFAULT 0,
           data_limit_bytes INTEGER DEFAULT 0,
+          user_id TEXT,
+          entity_version INTEGER DEFAULT 1,
+          tier TEXT DEFAULT 'VIP',
           status TEXT DEFAULT 'active',
           created_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )

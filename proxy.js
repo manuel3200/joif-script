@@ -84,6 +84,25 @@ function createProxyServer(options = {}) {
   const managedMode = options.managed !== undefined
     ? Boolean(options.managed)
     : security.getOperatingMode() === 'MANAGED';
+  let leaseCache = { at: 0, expired: false };
+  async function checkManagedLeaseExpired() {
+    if (!managedMode) return false;
+    if (typeof options.isLeaseExpired === 'function') {
+      return Boolean(await options.isLeaseExpired());
+    }
+    if (!database || typeof database.getConfig !== 'function') return false;
+    const now = Date.now();
+    if (now - leaseCache.at < 2000) return leaseCache.expired;
+    try {
+      const flag = (await database.getConfig('auspex_lease_expired', '0')) === '1';
+      const expAt = Number(await database.getConfig('auspex_auth_lease_expires_at', '0'));
+      const expired = flag || (Number.isFinite(expAt) && expAt > 0 && expAt <= now);
+      leaseCache = { at: now, expired };
+      return expired;
+    } catch (_) {
+      return false;
+    }
+  }
   let ipSignSecret = options.proxyIpSecret || null;
   if (!ipSignSecret) {
     try {
@@ -221,13 +240,22 @@ function createProxyServer(options = {}) {
         }
       }
 
-      // 4. Validación de HWID contra SQLite si se proporcionó (soporta HWID directo y derivado h_<24hex>)
+      // 4. En modo MANAGED con lease offline vencido: bloquear nuevos logins/túneles sin cortar sesiones activas
+      if (await checkManagedLeaseExpired()) {
+        clientSocket.write(
+          'HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nNodo sin sincronización con Auspex (lease offline vencido).\r\n'
+        );
+        clientSocket.destroy();
+        return;
+      }
+
+      // 4b. Validación de HWID contra SQLite si se proporcionó (soporta HWID directo, v_<24hex> y h_<24hex>)
       if (hwid && database) {
         try {
           let derived = hwid;
           try { derived = security.deriveHwidUsername(hwid); } catch (_) {}
           const result = await database.query(
-            'SELECT username, status, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms FROM users WHERE hwid = ? COLLATE NOCASE OR username = ? COLLATE NOCASE OR username = ? COLLATE NOCASE LIMIT 1',
+            'SELECT username, status, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes FROM users WHERE hwid = ? COLLATE NOCASE OR username = ? COLLATE NOCASE OR username = ? COLLATE NOCASE LIMIT 1',
             [hwid, hwid, derived]
           );
 
@@ -239,7 +267,10 @@ function createProxyServer(options = {}) {
 
           const user = result.rows[0];
           const expires = Number(user.expires_at_ms) > 0 ? Number(user.expires_at_ms) : Date.parse(user.expiration_date);
-          if (user.status !== 'active' || (Number.isFinite(expires) && expires <= Date.now()) || security.isMultiloginLocked(user.username)) {
+          const limitBytes = Number(user.data_limit_bytes) > 0 ? Number(user.data_limit_bytes) : 0;
+          const usedBytes = Number(user.bytes_used) > 0 ? Number(user.bytes_used) : 0;
+          const quotaExceeded = limitBytes > 0 && usedBytes >= limitBytes;
+          if (user.status !== 'active' || (Number.isFinite(expires) && expires <= Date.now()) || quotaExceeded || security.isMultiloginLocked(user.username)) {
             clientSocket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nCuenta suspendida o expirada.\r\n');
             clientSocket.destroy();
             return;

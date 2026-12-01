@@ -16,6 +16,7 @@ CHAIN_TORRENT="JOIF_FW_TORRENT"
 CHAIN_SPAM="JOIF_FW_SPAM"
 CHAIN_SSRF="JOIF_FW_SSRF"
 CHAIN_CUSTOM="JOIF_FW_CUSTOM"
+TUNNEL_GROUP="joif_tunnels"
 
 TORRENT_STRINGS=(
     "BitTorrent"
@@ -95,6 +96,17 @@ ensure_chain_linked() {
     "$bin" -C FORWARD -j "$chain" 2>/dev/null || "$bin" -I FORWARD 1 -j "$chain" 2>/dev/null || true
 }
 
+ensure_tunnel_group() {
+    if ! getent group "$TUNNEL_GROUP" >/dev/null 2>&1; then
+        groupadd -r "$TUNNEL_GROUP" 2>/dev/null || true
+    fi
+    getent group "$TUNNEL_GROUP" 2>/dev/null | cut -d: -f3 || true
+}
+
+uses_oci_vcn_dns() {
+    grep -Eq '^[[:space:]]*nameserver[[:space:]]+169\.254\.169\.254([[:space:]]|$)' /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null
+}
+
 apply_fw_rules() {
     load_fw_conf
     local str_ok=0
@@ -133,8 +145,15 @@ apply_fw_rules() {
             unlink_and_destroy_chain "$bin" "$CHAIN_SPAM"
         fi
 
-        # 2b. Cadena Anti-SSRF Oracle Cloud (bloquea 127.0.0.0/8, 169.254.0.0/16 IMDS y RFC1918 para usuarios VPN UID 1000-65533)
+        # 2b. Cadena Anti-SSRF Oracle Cloud (bloquea 127.0.0.0/8, 169.254.0.0/16 IMDS, RFC1918, ::ffff:0:0/96 y ::1/fe80/fc00)
         if [ "${BLOCK_SSRF:-1}" = "1" ]; then
+            local tunnel_gid
+            tunnel_gid=$(ensure_tunnel_group)
+            local -a owner_matchers=("--uid-owner 1000-65533")
+            if [[ "$tunnel_gid" =~ ^[0-9]+$ ]]; then
+                owner_matchers=("--gid-owner ${tunnel_gid}" "--uid-owner 1000-65533")
+            fi
+
             "$bin" -N "$CHAIN_SSRF" 2>/dev/null || true
             "$bin" -F "$CHAIN_SSRF"
             # Excluir cuentas base administrativas del SO (ubuntu, opc, debian, admin)
@@ -146,29 +165,40 @@ apply_fw_rules() {
                 fi
             done
             if [ "$bin" = "iptables" ]; then
-                # Excepciones estrictas necesarias para BadVPN UDPGW y DNS local / SmartDNS
-                "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d 127.0.0.1/32 -p tcp --dport 7300 -j RETURN 2>/dev/null || true
-                "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d 127.0.0.1/32 -p tcp --dport 7200 -j RETURN 2>/dev/null || true
-                "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d 127.0.0.53/32 -p udp --dport 53 -j RETURN 2>/dev/null || true
-                "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d 127.0.0.53/32 -p tcp --dport 53 -j RETURN 2>/dev/null || true
-                "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d 127.0.0.1/32 -p udp --dport 53 -j RETURN 2>/dev/null || true
-                "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d 127.0.0.1/32 -p tcp --dport 53 -j RETURN 2>/dev/null || true
-                if [ -f /etc/joif-smartdns-client.conf ]; then
-                    local sd_ip
-                    sd_ip=$(grep -m1 '^SMARTDNS_IP=' /etc/joif-smartdns-client.conf 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
-                    if [[ "$sd_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-                        "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d "${sd_ip}/32" -p udp --dport 53 -j RETURN 2>/dev/null || true
-                        "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d "${sd_ip}/32" -p tcp --dport 53 -j RETURN 2>/dev/null || true
+                for matcher in "${owner_matchers[@]}"; do
+                    read -ra m_args <<< "$matcher"
+                    # Excepciones quirúrgicas: BadVPN UDPGW (:7300/:7200) y solo puerto :53 DNS local/SmartDNS
+                    "$bin" -A "$CHAIN_SSRF" -m owner "${m_args[@]}" -d 127.0.0.1/32 -p tcp --dport 7300 -j RETURN 2>/dev/null || true
+                    "$bin" -A "$CHAIN_SSRF" -m owner "${m_args[@]}" -d 127.0.0.1/32 -p tcp --dport 7200 -j RETURN 2>/dev/null || true
+                    "$bin" -A "$CHAIN_SSRF" -m owner "${m_args[@]}" -d 127.0.0.53/32 -p udp --dport 53 -j RETURN 2>/dev/null || true
+                    "$bin" -A "$CHAIN_SSRF" -m owner "${m_args[@]}" -d 127.0.0.53/32 -p tcp --dport 53 -j RETURN 2>/dev/null || true
+                    "$bin" -A "$CHAIN_SSRF" -m owner "${m_args[@]}" -d 127.0.0.1/32 -p udp --dport 53 -j RETURN 2>/dev/null || true
+                    "$bin" -A "$CHAIN_SSRF" -m owner "${m_args[@]}" -d 127.0.0.1/32 -p tcp --dport 53 -j RETURN 2>/dev/null || true
+                    if [ -f /etc/joif-smartdns-client.conf ]; then
+                        local sd_ip
+                        sd_ip=$(grep -m1 '^SMARTDNS_IP=' /etc/joif-smartdns-client.conf 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
+                        if [[ "$sd_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+                            "$bin" -A "$CHAIN_SSRF" -m owner "${m_args[@]}" -d "${sd_ip}/32" -p udp --dport 53 -j RETURN 2>/dev/null || true
+                            "$bin" -A "$CHAIN_SSRF" -m owner "${m_args[@]}" -d "${sd_ip}/32" -p tcp --dport 53 -j RETURN 2>/dev/null || true
+                        fi
                     fi
-                fi
-                # Bloquear loopback restante (API :3000, SSH :22), Oracle Cloud IMDS y redes privadas RFC1918
-                for cidr in 127.0.0.0/8 169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
-                    "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d "$cidr" -j DROP 2>/dev/null || true
+                    # Si el nodo usa DNS de VCN OCI (169.254.169.254:53), permitir ÚNICAMENTE puerto 53 (nunca HTTP 80 IMDS)
+                    if uses_oci_vcn_dns || [ "${ALLOW_OCI_VCN_DNS:-0}" = "1" ]; then
+                        "$bin" -A "$CHAIN_SSRF" -m owner "${m_args[@]}" -d 169.254.169.254/32 -p udp --dport 53 -j RETURN 2>/dev/null || true
+                        "$bin" -A "$CHAIN_SSRF" -m owner "${m_args[@]}" -d 169.254.169.254/32 -p tcp --dport 53 -j RETURN 2>/dev/null || true
+                    fi
+                    # Bloquear loopback restante (API :3000, SSH :22), Oracle Cloud IMDS HTTP y redes privadas RFC1918
+                    for cidr in 127.0.0.0/8 169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+                        "$bin" -A "$CHAIN_SSRF" -m owner "${m_args[@]}" -d "$cidr" -j DROP 2>/dev/null || true
+                    done
                 done
             else
-                # Espejo IPv6 Anti-SSRF
-                for cidr6 in ::1/128 fe80::/10 fc00::/7; do
-                    "$bin" -A "$CHAIN_SSRF" -m owner --uid-owner 1000-65533 -d "$cidr6" -j DROP 2>/dev/null || true
+                # Espejo IPv6 Anti-SSRF + bloqueo explícito de direcciones IPv4-mapped IPv6 (::ffff:0:0/96)
+                for matcher in "${owner_matchers[@]}"; do
+                    read -ra m_args <<< "$matcher"
+                    for cidr6 in ::1/128 ::ffff:0:0/96 fe80::/10 fc00::/7; do
+                        "$bin" -A "$CHAIN_SSRF" -m owner "${m_args[@]}" -d "$cidr6" -j DROP 2>/dev/null || true
+                    done
                 done
             fi
             "$bin" -C OUTPUT -j "$CHAIN_SSRF" 2>/dev/null || "$bin" -I OUTPUT 1 -j "$CHAIN_SSRF" 2>/dev/null || true
@@ -265,6 +295,16 @@ show_blocked_list() {
     echo -e "  ${white}Anti-Torrent / P2P  :${plain} ${t_st}"
     echo -e "  ${white}Anti-SPAM (SMTP)    :${plain} ${s_st}"
     echo -e "  ${white}Anti-SSRF OCI/Local :${plain} ${ssrf_st}"
+    local gid_now
+    gid_now=$(getent group "$TUNNEL_GROUP" 2>/dev/null | cut -d: -f3 || true)
+    if [[ "$gid_now" =~ ^[0-9]+$ ]]; then
+        echo -e "  ${white}Grupo Túneles POSIX :${plain} ${green}${TUNNEL_GROUP} (gid=${gid_now})${plain}"
+    else
+        echo -e "  ${white}Grupo Túneles POSIX :${plain} ${yellow}Solo --uid-owner 1000-65533${plain}"
+    fi
+    if ip6tables -L "$CHAIN_SSRF" -n 2>/dev/null | grep -q '::ffff:0:0/96'; then
+        echo -e "  ${white}Filtro IPv4-mapped  :${plain} ${green}::ffff:0:0/96 DROP activo${plain}"
+    fi
     if has_xt_string; then
         echo -e "  ${white}Módulo xt_string    :${plain} ${green}Soportado por Kernel${plain}"
     else

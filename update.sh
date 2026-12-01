@@ -94,6 +94,8 @@ EOF
     systemctl is-active --quiet joif-telegram && systemctl restart joif-telegram 2>/dev/null || true
     if [ -f /etc/joif-firewall.conf ]; then
         bash /root/joif-core/modules/network/firewall_manager.sh --apply >/dev/null 2>&1 || true
+    else
+        getent group joif_tunnels >/dev/null 2>&1 || groupadd -r joif_tunnels 2>/dev/null || true
     fi
 
     echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
