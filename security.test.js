@@ -56,3 +56,49 @@ test('rate limiter and user patch validator enforce limits and sanitize edits', 
   assert.throws(() => security.validateUserPatch({ max_connections: 999 }, existing));
   assert.throws(() => security.validateUserPatch({}, existing));
 });
+test('setup, update.sh and network_tuning.sh unify OpenSSH keepalive (20s x 3) with sshd -t validation and rollback', () => {
+  const readScript = (...parts) => fs.readFileSync(path.join(__dirname, ...parts), 'utf8');
+  const setupScript = readScript('setup');
+  const updateScript = readScript('update.sh');
+  const tuningScript = readScript('modules', 'system', 'network_tuning.sh');
+  const utilsScript = readScript('core', 'utils.sh');
+
+  for (const [name, content] of [['setup', setupScript], ['update.sh', updateScript], ['network_tuning.sh', tuningScript]]) {
+    assert.equal(content.includes('\r\n'), false, `${name} debe mantener saltos de línea LF`);
+  }
+
+  // setup: 01-password-auth.conf con ClientAliveInterval 20 / ClientAliveCountMax 3, backup/rollback y sshd -t antes de recargar
+  assert.match(setupScript, /01-password-auth\.conf/);
+  assert.match(setupScript, /^ClientAliveInterval 20$/m);
+  assert.match(setupScript, /^ClientAliveCountMax 3$/m);
+  assert.doesNotMatch(setupScript, /^ClientAliveInterval 30$/m);
+  assert.doesNotMatch(setupScript, /^ClientAliveCountMax 2$/m);
+  assert.match(setupScript, /cp -a "\$AUTH_CONF" "\$AUTH_BAK"/);
+  assert.match(setupScript, /mv -f "\$AUTH_BAK" "\$AUTH_CONF"/);
+  assert.ok(setupScript.indexOf('sshd -t') > 0 && setupScript.indexOf('sshd -t') < setupScript.indexOf('safe_reload_ssh'));
+  assert.ok(utilsScript.includes('if ! sshd -t') && utilsScript.indexOf('if ! sshd -t') < utilsScript.indexOf('systemctl reload ssh'));
+
+  // network_tuning.sh: 99-vpn-speed.conf y 01-password-auth.conf a 20 / 3, backup + rollback conjunto y sshd -t antes de reload
+  assert.match(tuningScript, /SSH_CONF="\/etc\/ssh\/sshd_config\.d\/99-vpn-speed\.conf"/);
+  assert.match(tuningScript, /SSH_AUTH_CONF="\/etc\/ssh\/sshd_config\.d\/01-password-auth\.conf"/);
+  assert.match(tuningScript, /^ClientAliveInterval 20$/m);
+  assert.match(tuningScript, /^ClientAliveCountMax 3$/m);
+  assert.doesNotMatch(tuningScript, /^ClientAliveInterval 15$/m);
+  assert.doesNotMatch(tuningScript, /^ClientAliveCountMax 4$/m);
+  assert.match(tuningScript, /cp -a "\$SSH_AUTH_CONF" "\$SSH_AUTH_BACKUP"/);
+  assert.match(tuningScript, /mv -f "\$SSH_AUTH_BACKUP" "\$SSH_AUTH_CONF"/);
+  assert.match(tuningScript, /mv -f "\$SSH_BACKUP" "\$SSH_CONF"/);
+  assert.ok(tuningScript.indexOf('if sshd -t') > 0 && tuningScript.indexOf('if sshd -t') < tuningScript.indexOf('systemctl reload ssh'));
+
+  // update.sh: migra 01-password-auth.conf (30 -> 20/3) y 99-vpn-speed.conf (15 -> 20/3) con backup, sshd -t, rollback y reload seguro
+  assert.match(updateScript, /migrate_ssh_keepalive "\/etc\/ssh\/sshd_config\.d\/01-password-auth\.conf" "30"/);
+  assert.match(updateScript, /migrate_ssh_keepalive "\/etc\/ssh\/sshd_config\.d\/99-vpn-speed\.conf" "15"/);
+  assert.ok(updateScript.includes('ClientAliveInterval 20'));
+  assert.ok(updateScript.includes('ClientAliveCountMax 3'));
+  assert.match(updateScript, /cp -a "\$conf" "\$bak"/);
+  assert.match(updateScript, /mv -f "\$bak" "\$conf"/);
+  const keepaliveBlock = updateScript.slice(updateScript.indexOf('migrate_ssh_keepalive()'));
+  assert.ok(keepaliveBlock.indexOf('if sshd -t') > 0);
+  assert.ok(keepaliveBlock.indexOf('sshd -t') < keepaliveBlock.indexOf('systemctl reload ssh'));
+  assert.match(keepaliveBlock, /systemctl reload ssh .* \|\| systemctl reload sshd/);
+});

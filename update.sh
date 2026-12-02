@@ -67,6 +67,35 @@ EOF
             rm -f "$HARDEN_CONF"
         fi
     fi
+
+    # Migrar keepalive OpenSSH legado (30s/15s -> 20s x 3) con backup, validación sshd -t y rollback
+    SSH_KEEPALIVE_CHANGED=0
+    migrate_ssh_keepalive() {
+        local conf="$1"
+        local old_interval="$2"
+        if [ -f "$conf" ] && grep -qE "^[[:space:]]*ClientAliveInterval[[:space:]]+${old_interval}([[:space:]]|$)" "$conf"; then
+            local bak="${conf}.bak.$(date +%s).$$"
+            if cp -a "$conf" "$bak"; then
+                sed -i -E "s/^[[:space:]]*ClientAliveInterval[[:space:]]+${old_interval}([[:space:]]+.*|$)/ClientAliveInterval 20/" "$conf"
+                if grep -qE '^[[:space:]]*ClientAliveCountMax[[:space:]]+' "$conf"; then
+                    sed -i -E 's/^[[:space:]]*ClientAliveCountMax[[:space:]]+.*/ClientAliveCountMax 3/' "$conf"
+                else
+                    echo "ClientAliveCountMax 3" >> "$conf"
+                fi
+                if sshd -t 2>/dev/null; then
+                    rm -f "$bak"
+                    SSH_KEEPALIVE_CHANGED=1
+                else
+                    mv -f "$bak" "$conf"
+                fi
+            fi
+        fi
+    }
+    migrate_ssh_keepalive "/etc/ssh/sshd_config.d/01-password-auth.conf" "30"
+    migrate_ssh_keepalive "/etc/ssh/sshd_config.d/99-vpn-speed.conf" "15"
+    if [ "$SSH_KEEPALIVE_CHANGED" = "1" ] && sshd -t 2>/dev/null; then
+        systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+    fi
     if [ ! -f /etc/security/limits.d/99-joif-vpn.conf ]; then
         cat << 'EOF' > /etc/security/limits.d/99-joif-vpn.conf
 * soft nproc 32

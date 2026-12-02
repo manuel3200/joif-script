@@ -70,10 +70,19 @@ echo -e "\n ${yellow}[*] Paso 3: Optimizando servidor OpenSSH para baja latencia
 mkdir -p /etc/ssh/sshd_config.d
 SSH_CONF="/etc/ssh/sshd_config.d/99-vpn-speed.conf"
 SSH_BACKUP=""
+SSH_AUTH_CONF="/etc/ssh/sshd_config.d/01-password-auth.conf"
+SSH_AUTH_BACKUP=""
 
 if [ -f "$SSH_CONF" ]; then
-    SSH_BACKUP="${SSH_CONF}.bak.$(date +%s)"
+    SSH_BACKUP="${SSH_CONF}.bak.$(date +%s).$$"
     cp -a "$SSH_CONF" "$SSH_BACKUP"
+fi
+
+if [ -f "$SSH_AUTH_CONF" ]; then
+    SSH_AUTH_BACKUP="${SSH_AUTH_CONF}.bak.$(date +%s).$$"
+    if ! cp -a "$SSH_AUTH_CONF" "$SSH_AUTH_BACKUP"; then
+        SSH_AUTH_BACKUP=""
+    fi
 fi
 
 # Filtra una lista separada por comas dejando solo los algoritmos soportados por el OpenSSH instalado
@@ -105,8 +114,8 @@ KEYS_LIST=$(filter_ssh_algos key "ssh-rsa,ecdsa-sha2-nistp256,ssh-ed25519")
 {
     cat << 'EOF'
 # Keepalive para evitar cortes de antena 4G / NAT de la operadora
-ClientAliveInterval 15
-ClientAliveCountMax 4
+ClientAliveInterval 20
+ClientAliveCountMax 3
 TCPKeepAlive yes
 
 # Desactivar compresión SSH (ahorra CPU del servidor y reduce 5-10ms de latencia)
@@ -134,12 +143,27 @@ EOF
     fi
 } > "$SSH_CONF"
 
+# Sincronizar 01-password-auth.conf (OpenSSH aplica precedencia first-match-wins)
+if [ -f "$SSH_AUTH_CONF" ] && [ -n "$SSH_AUTH_BACKUP" ] && [ -f "$SSH_AUTH_BACKUP" ]; then
+    if grep -qE '^[[:space:]]*ClientAliveInterval[[:space:]]+' "$SSH_AUTH_CONF"; then
+        sed -i -E 's/^[[:space:]]*ClientAliveInterval[[:space:]]+.*/ClientAliveInterval 20/' "$SSH_AUTH_CONF"
+    else
+        echo "ClientAliveInterval 20" >> "$SSH_AUTH_CONF"
+    fi
+    if grep -qE '^[[:space:]]*ClientAliveCountMax[[:space:]]+' "$SSH_AUTH_CONF"; then
+        sed -i -E 's/^[[:space:]]*ClientAliveCountMax[[:space:]]+.*/ClientAliveCountMax 3/' "$SSH_AUTH_CONF"
+    else
+        echo "ClientAliveCountMax 3" >> "$SSH_AUTH_CONF"
+    fi
+fi
+
 # Asegurar directorio de separación de privilegios antes de validar con sshd -t
 mkdir -p /run/sshd
 chmod 0755 /run/sshd
 
 if sshd -t 2>/dev/null; then
     [ -n "$SSH_BACKUP" ] && rm -f "$SSH_BACKUP"
+    [ -n "$SSH_AUTH_BACKUP" ] && rm -f "$SSH_AUTH_BACKUP"
     if systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null; then
         echo -e " ${green}✔ OpenSSH validado (sshd -t) y recargado con éxito.${plain}"
     elif systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null; then
@@ -154,7 +178,10 @@ else
     else
         rm -f "$SSH_CONF"
     fi
-    echo -e " ${yellow}⚠ Se realizó rollback de ${SSH_CONF}. El servicio SSH no fue reiniciado.${plain}"
+    if [ -n "$SSH_AUTH_BACKUP" ] && [ -f "$SSH_AUTH_BACKUP" ]; then
+        mv -f "$SSH_AUTH_BACKUP" "$SSH_AUTH_CONF"
+    fi
+    echo -e " ${yellow}⚠ Se realizó rollback de la configuración SSH. El servicio SSH no fue reiniciado.${plain}"
 fi
 
 # Límites PAM anti-forkbomb por usuario VPN

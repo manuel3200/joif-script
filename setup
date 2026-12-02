@@ -170,17 +170,20 @@ persist_firewall
 
 grep -qxF '/bin/false' /etc/shells 2>/dev/null || echo '/bin/false' >> /etc/shells
 mkdir -p /etc/ssh/sshd_config.d
-cat << 'EOF' > /etc/ssh/sshd_config.d/01-password-auth.conf
+AUTH_CONF="/etc/ssh/sshd_config.d/01-password-auth.conf"
+AUTH_BAK=""
+[ -f "$AUTH_CONF" ] && AUTH_BAK="${AUTH_CONF}.bak.$(date +%s).$$" && cp -a "$AUTH_CONF" "$AUTH_BAK"
+cat << 'EOF' > "$AUTH_CONF"
 PasswordAuthentication yes
 KbdInteractiveAuthentication yes
 PermitEmptyPasswords no
-ClientAliveInterval 30
-ClientAliveCountMax 2
+ClientAliveInterval 20
+ClientAliveCountMax 3
 EOF
 
 HARDEN_CONF="/etc/ssh/sshd_config.d/90-joif-hardening.conf"
 HARDEN_BAK=""
-[ -f "$HARDEN_CONF" ] && HARDEN_BAK="${HARDEN_CONF}.bak.$(date +%s)" && cp -a "$HARDEN_CONF" "$HARDEN_BAK"
+[ -f "$HARDEN_CONF" ] && HARDEN_BAK="${HARDEN_CONF}.bak.$(date +%s).$$" && cp -a "$HARDEN_CONF" "$HARDEN_BAK"
 cat << 'EOF' > "$HARDEN_CONF"
 GatewayPorts no
 AllowAgentForwarding no
@@ -190,9 +193,11 @@ PermitUserRC no
 EOF
 mkdir -p /run/sshd && chmod 0755 /run/sshd
 if sshd -t 2>/dev/null; then
+    [ -n "$AUTH_BAK" ] && rm -f "$AUTH_BAK"
     [ -n "$HARDEN_BAK" ] && rm -f "$HARDEN_BAK"
 else
-    [ -n "$HARDEN_BAK" ] && [ -f "$HARDEN_BAK" ] && mv -f "$HARDEN_BAK" "$HARDEN_CONF" || rm -f "$HARDEN_CONF"
+    if [ -n "$AUTH_BAK" ] && [ -f "$AUTH_BAK" ]; then mv -f "$AUTH_BAK" "$AUTH_CONF"; else rm -f "$AUTH_CONF"; fi
+    if [ -n "$HARDEN_BAK" ] && [ -f "$HARDEN_BAK" ]; then mv -f "$HARDEN_BAK" "$HARDEN_CONF"; else rm -f "$HARDEN_CONF"; fi
 fi
 
 mkdir -p /etc/security/limits.d
