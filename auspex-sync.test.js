@@ -476,11 +476,16 @@ test('auspex-client WSS end-to-end: SYNC_SNAPSHOT (chpasswd -e), state_hash v2, 
   assert.equal(skewRes.ok, false);
   assert.equal(skewRes.reason, 'CLOCK_SKEW');
 
-  // 5. KICK_USER con MULTILOGIN mata el PID exacto y activa lock temporal de 5 min
+  // 5. KICK_USER con MULTILOGIN mata el PID exacto SIN lock 5 min; MULTILOGIN_PINGPONG_LOCK sí activa lock temporal de 5 min
   await client.handleMessage(JSON.stringify({
     type: 'KICK_USER', leader_epoch: 5, server_time_ms: fixedNow, username: hwidUser, pid: 4321, reason: 'MULTILOGIN'
   }));
   assert.ok(sysCalls.some((c) => c.args.includes('kill') && c.args.includes('4321')));
+  assert.equal(security.isMultiloginLocked(hwidUser, fixedNow + 1000), false);
+
+  await client.handleMessage(JSON.stringify({
+    type: 'KICK_USER', leader_epoch: 5, server_time_ms: fixedNow, username: hwidUser, pid: 4321, reason: 'MULTILOGIN_PINGPONG_LOCK'
+  }));
   assert.equal(security.isMultiloginLocked(hwidUser, fixedNow + 1000), true);
 
   // 6. TRIGGER_UPDATE ejecuta estrictamente el actualizador sin argumentos externos
@@ -1346,4 +1351,120 @@ test('VPS-12: timeout de pong dispara ws.terminate() y pong no limpia auspex_lea
   });
   assert.equal(sock.terminated, true);
   assert.ok(sock.pingCount >= 1);
+});
+
+test('Regresión Auspex: SYNC_DELTA UPSERT preserva quota_exhausted, handleTelemetryAck rechaza event_id discrepante y SYNC_SNAPSHOT sin array users no borra usuarios', async (t) => {
+  const fixedNow = 1700000000000;
+  const configMap = new Map();
+  const sysCalls = [];
+  const dbRows = new Map([
+    ['v_quota_user', {
+      id: 1,
+      user_id: 'vip:quota1',
+      entity_version: 2,
+      username: 'v_quota_user',
+      status: 'quota_exhausted',
+      bytes_used: 5000,
+      data_limit_bytes: 5000
+    }]
+  ]);
+  const db = {
+    async getConfig(k, d) { return configMap.has(k) ? configMap.get(k) : d; },
+    async setConfig(k, v) { configMap.set(k, String(v)); },
+    async query(sql, params = []) {
+      const s = sql.trim();
+      if (s.startsWith('SELECT id, user_id')) {
+        const row = dbRows.get(params[0]);
+        return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+      }
+      if (s.startsWith('INSERT INTO users')) {
+        const [username, , , , , , , dataLimitBytes, userId, entityVersion, , status] = params;
+        const prev = dbRows.get(username) || { id: 1, bytes_used: 0 };
+        dbRows.set(username, { ...prev, username, user_id: userId, entity_version: entityVersion, data_limit_bytes: dataLimitBytes, status });
+        return { rows: [], rowCount: 1 };
+      }
+      if (s.startsWith('DELETE FROM users')) {
+        dbRows.clear();
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: Array.from(dbRows.values()), rowCount: dbRows.size };
+    }
+  };
+  const collector = security.createTrafficCollector({
+    listSessions: async () => [{ user: 'v_quota_user', pid: 7777, etimes: 30 }],
+    readProcIo: () => 'rchar: 1024\nwchar: 1024\n'
+  });
+  const sent = [];
+  class StubWs {
+    constructor() { this.readyState = 1; }
+    on() {}
+    send(raw) { sent.push(JSON.parse(raw)); }
+    close() { this.readyState = 3; }
+  }
+  const client = createAuspexClient({
+    db,
+    trafficCollector: collector,
+    env: { AUSPEX_SYNC_URL: 'ws://127.0.0.1:1', AUSPEX_NODE_TOKEN: 'tok-reg', AUSPEX_SERVER_ID: 'vip-reg-01' },
+    WebSocketCtor: StubWs,
+    readLinuxUsers: () => ['v_quota_user'],
+    system: async (cmd, args) => {
+      sysCalls.push({ cmd, args });
+      return '';
+    },
+    nowFn: () => fixedNow
+  });
+  t.after(() => client.stop());
+  await client.start();
+
+  // 1. SYNC_DELTA UPSERT con misma cuota no desbloquea (no usermod -U) y mantiene status = 'quota_exhausted'
+  const deltaRes = await client.handleMessage(JSON.stringify({
+    type: 'SYNC_DELTA',
+    action: 'UPSERT',
+    event_id: 'evt-quota-preserve',
+    leader_epoch: 1,
+    server_time_ms: fixedNow,
+    sync_seq: 1,
+    user: {
+      user_id: 'vip:quota1',
+      username: 'v_quota_user',
+      pass_sha512: '$6$saltsalt$12345678901234567890123456789012345678901234567890123456789012345678901234567890123456',
+      expires_at_ms: fixedNow + 86400000,
+      max_connections: 1,
+      quota_bytes: 5000,
+      status: 'active',
+      entity_version: 3
+    }
+  }));
+  assert.equal(deltaRes.ok, true);
+  assert.equal(dbRows.get('v_quota_user').status, 'quota_exhausted');
+  assert.equal(sysCalls.some((c) => c.args.includes('usermod') && c.args.includes('-U')), false);
+
+  // 2. handleTelemetryAck rechaza event_id discrepante aunque node_sequence coincida
+  await client.sendTelemetry();
+  const tel = sent.find((m) => m.type === 'TELEMETRY');
+  assert.ok(tel);
+  const badAck = await client.handleMessage(JSON.stringify({
+    type: 'TELEMETRY_ACK',
+    leader_epoch: 1,
+    server_time_ms: fixedNow,
+    event_id: 'wrong-event-id',
+    node_id: 'vip-reg-01',
+    node_sequence: tel.node_sequence,
+    applied: 1
+  }));
+  assert.equal(badAck.ok, false);
+  assert.equal(badAck.reason, 'MISMATCHED_TELEMETRY_ACK');
+  assert.ok(client.getState().inFlightTelemetry, 'inFlightTelemetry no debe limpiarse ante ACK discrepante');
+
+  // 3. SYNC_SNAPSHOT malformado sin array users es rechazado sin borrar usuarios locales
+  const badSnap = await client.handleMessage(JSON.stringify({
+    type: 'SYNC_SNAPSHOT',
+    leader_epoch: 1,
+    server_time_ms: fixedNow,
+    sync_seq: 2,
+    users: null
+  }));
+  assert.equal(badSnap.ok, false);
+  assert.equal(badSnap.reason, 'INVALID_SNAPSHOT_USERS');
+  assert.equal(dbRows.has('v_quota_user'), true, 'SYNC_SNAPSHOT malformado no debe borrar usuarios locales');
 });

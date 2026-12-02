@@ -11,19 +11,22 @@ echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━�
 SUCCESS=0
 if [ -d "/root/joif-core/.git" ]; then
     cd /root/joif-core || exit 1
-    git fetch origin main >/dev/null 2>&1
-    if git reset --hard origin/main >/dev/null 2>&1; then
+    if git fetch origin main >/dev/null 2>&1 && git reset --hard origin/main >/dev/null 2>&1; then
         SUCCESS=1
     fi
 fi
 
 if [ "$SUCCESS" != "1" ]; then
     echo -e " \033[1;33m[*] Descargando paquete de respaldo...\033[0m"
-    wget -qO /tmp/core.zip "https://repo.juanconnect.online/joif-repo.zip?t=$(date +%s)"
-    if [ -f /tmp/core.zip ]; then
-        unzip -qo /tmp/core.zip -d /root/joif-core >/dev/null 2>&1
-        rm -f /tmp/core.zip
-        SUCCESS=1
+    tmp_zip=$(mktemp /tmp/joif-core-XXXXXX.zip)
+    if [ -n "$tmp_zip" ]; then
+        if wget -qO "$tmp_zip" "https://repo.juanconnect.online/joif-repo.zip?t=$(date +%s)" \
+            && [ -s "$tmp_zip" ] \
+            && unzip -tq "$tmp_zip" >/dev/null 2>&1 \
+            && unzip -qo "$tmp_zip" -d /root/joif-core >/dev/null 2>&1; then
+            SUCCESS=1
+        fi
+        rm -f "$tmp_zip"
     fi
 fi
 

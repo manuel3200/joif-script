@@ -28,11 +28,14 @@ fi
 
 read -r -p "$(echo -e "${yellow}¿Eliminar también las cuentas VPN de Linux? [s/N]: ${plain}")" purge_users
 if [[ "$purge_users" =~ ^[SsYy]$ ]] && [ -f /root/joif-core/database.sqlite ]; then
-    while IFS='|' read -r uname uhwid; do
-        target="${uhwid:-$uname}"
+    while IFS='|' read -r uname _uhwid; do
+        target="$uname"
         [ -z "$target" ] && continue
-        pkill -KILL -u "$target" 2>/dev/null || true
-        userdel -f "$target" 2>/dev/null || true
+        target_uid=$(getent passwd "$target" 2>/dev/null | cut -d: -f3)
+        if [[ "$target_uid" =~ ^[0-9]+$ ]] && (( 10#$target_uid >= 1000 && 10#$target_uid < 65534 )); then
+            pkill -KILL -u "$target" 2>/dev/null || true
+            userdel -f -- "$target" 2>/dev/null || true
+        fi
     done < <(sqlite3 -separator '|' /root/joif-core/database.sqlite "SELECT username, hwid FROM users;" 2>/dev/null)
     echo -e "  ${green}✔ Cuentas VPN de Linux eliminadas.${plain}"
 fi

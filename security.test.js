@@ -173,3 +173,13 @@ test('VPS-23: sessionSecret recovers cleanly if another process creates .session
     fs.writeFileSync = origWrite;
   }
 });
+
+test('joif.decrypt rejects malformed or non-string payloads with Error("Cifrado inválido.") instead of TypeError', () => {
+  const joif = require('./joif');
+  for (const bad of ['invalid', '', 'JOIF_VPN_V1:onlytwo', null, undefined, 12345]) {
+    assert.throws(
+      () => joif.decrypt(bad),
+      (err) => err instanceof Error && !(err instanceof TypeError) && err.message === 'Cifrado inválido.'
+    );
+  }
+});

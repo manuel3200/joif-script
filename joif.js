@@ -7,8 +7,11 @@ function encrypt(config) {
   return 'JOIF_VPN_V1:' + iv.toString('base64') + ':' + data.toString('base64');
 }
 function decrypt(data) {
-  const parts = data.split(':'), iv = Buffer.from(parts[1], 'base64'), bytes = Buffer.from(parts[2], 'base64');
-  if (parts[0] !== 'JOIF_VPN_V1' || parts.length !== 3 || iv.length !== 12 || bytes.length < 17) throw Error('Cifrado inválido.');
+  if (typeof data !== 'string') throw Error('Cifrado inválido.');
+  const parts = data.split(':');
+  if (parts.length !== 3 || parts[0] !== 'JOIF_VPN_V1') throw Error('Cifrado inválido.');
+  const iv = Buffer.from(parts[1], 'base64'), bytes = Buffer.from(parts[2], 'base64');
+  if (iv.length !== 12 || bytes.length < 17) throw Error('Cifrado inválido.');
   const cipher = crypto.createDecipheriv('aes-256-gcm', KEY, iv); cipher.setAuthTag(bytes.subarray(-16));
   return JSON.parse(Buffer.concat([cipher.update(bytes.subarray(0,-16)), cipher.final()]).toString('utf8'));
 }

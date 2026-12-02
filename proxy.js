@@ -167,7 +167,7 @@ function createProxyServer(options = {}) {
     }
   }
 
-  const server = net.createServer((clientSocket) => {
+  const server = net.createServer({ allowHalfOpen: true }, (clientSocket) => {
     // 1. Optimización para latencia cero en juegos (Desactivar Nagle)
     clientSocket.setNoDelay(true);
     // 2. Anti-desconexiones en redes móviles (Keepalive cada 15 segundos)
@@ -179,6 +179,8 @@ function createProxyServer(options = {}) {
     }, 10000);
     const clearHandshakeTimer = () => clearTimeout(handshakeTimeout);
     clientSocket.on('close', clearHandshakeTimer);
+    const onHandshakeEnd = () => clientSocket.destroy();
+    clientSocket.on('end', onHandshakeEnd);
 
     let chunks = [];
     let totalLength = 0;
@@ -193,10 +195,15 @@ function createProxyServer(options = {}) {
       const searchSlice = chunk.length > maxSearchInChunk ? chunk.subarray(0, maxSearchInChunk) : chunk;
       const searchBuf = tail.length > 0 ? Buffer.concat([tail, searchSlice]) : searchSlice;
 
-      let relEnd = searchBuf.indexOf('\r\n\r\n');
+      const crlfIdx = searchBuf.indexOf('\r\n\r\n');
+      const lfIdx = searchBuf.indexOf('\n\n');
+      let relEnd = -1;
       let delimiterLength = 4;
-      if (relEnd === -1) {
-        relEnd = searchBuf.indexOf('\n\n');
+      if (crlfIdx !== -1 && (lfIdx === -1 || crlfIdx <= lfIdx)) {
+        relEnd = crlfIdx;
+        delimiterLength = 4;
+      } else if (lfIdx !== -1) {
+        relEnd = lfIdx;
         delimiterLength = 2;
       }
 
@@ -230,6 +237,7 @@ function createProxyServer(options = {}) {
       // Cabeceras completas recibidas
       clearHandshakeTimer();
       clientSocket.removeListener('data', onData);
+      clientSocket.removeListener('end', onHandshakeEnd);
 
       const buffer = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalLength);
       chunks = [];
@@ -287,6 +295,7 @@ function createProxyServer(options = {}) {
           clientSocket.remoteAddress,
           ipSignSecret
         );
+        let apiResponded = false;
         const apiSocket = net.createConnection({ port: apiPort, host: '127.0.0.1' }, () => {
           if (clientSocket.destroyed) {
             apiSocket.destroy();
@@ -295,8 +304,17 @@ function createProxyServer(options = {}) {
           apiSocket.write(forwardedBuffer);
           if (!isBodilessMethod) {
             clientSocket.pipe(apiSocket);
+          } else {
+            clientSocket.resume();
           }
           apiSocket.pipe(clientSocket);
+        });
+        apiSocket.once('data', () => { apiResponded = true; });
+        clientSocket.on('end', () => {
+          if (apiResponded) {
+            try { apiSocket.destroy(); } catch (_) {}
+            clientSocket.destroy();
+          }
         });
         apiSocket.setTimeout(15000, () => apiSocket.destroy());
         apiSocket.on('error', () => {
@@ -332,10 +350,14 @@ function createProxyServer(options = {}) {
       // Multiplexado opcional V2Ray / Xray WebSocket por ruta (ej. GET /v2ray HTTP/1.1 -> 127.0.0.1:V2RAY_PORT)
       if (v2rayPort > 0 && v2rayPort < 65536) {
         if (reqLine.decodedPath === v2rayPath || reqLine.decodedPath.startsWith(v2rayPath + '/')) {
-          if (clientSocket.destroyed) return;
+          if (clientSocket.destroyed || clientSocket.readableEnded) {
+            clientSocket.destroy();
+            return;
+          }
           const v2Socket = net.createConnection({ port: v2rayPort, host: '127.0.0.1' }, () => {
-            if (clientSocket.destroyed) {
+            if (clientSocket.destroyed || clientSocket.readableEnded) {
               v2Socket.destroy();
+              clientSocket.destroy();
               return;
             }
             v2Socket.setNoDelay(true);
@@ -379,14 +401,20 @@ function createProxyServer(options = {}) {
 
       // 4. En modo MANAGED con lease offline vencido: bloquear nuevos logins/túneles sin cortar sesiones activas
       if (await checkManagedLeaseExpired()) {
-        if (clientSocket.destroyed) return;
+        if (clientSocket.destroyed || clientSocket.readableEnded) {
+          clientSocket.destroy();
+          return;
+        }
         clientSocket.write(
           'HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nNodo sin sincronización con Auspex (lease offline vencido).\r\n'
         );
         clientSocket.destroy();
         return;
       }
-      if (clientSocket.destroyed) return;
+      if (clientSocket.destroyed || clientSocket.readableEnded) {
+        clientSocket.destroy();
+        return;
+      }
 
       // 4b. Validación de HWID contra SQLite si se proporcionó (soporta multi-asiento HWID, v_<24hex> y h_<24hex>)
       if (hwid && database) {
@@ -397,7 +425,10 @@ function createProxyServer(options = {}) {
             'SELECT username, status, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes, COALESCE(multilogin_locked_until_ms, 0) AS multilogin_locked_until_ms FROM users WHERE hwid = ? COLLATE NOCASE OR username = ? COLLATE NOCASE OR username = ? COLLATE NOCASE LIMIT 50',
             [hwid, hwid, derived]
           );
-          if (clientSocket.destroyed) return;
+          if (clientSocket.destroyed || clientSocket.readableEnded) {
+            clientSocket.destroy();
+            return;
+          }
 
           if (!result || result.rowCount === 0 || !Array.isArray(result.rows) || result.rows.length === 0) {
             clientSocket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nDispositivo no autorizado.\r\n');
@@ -422,15 +453,19 @@ function createProxyServer(options = {}) {
         }
       }
 
-      if (clientSocket.destroyed) return;
+      if (clientSocket.destroyed || clientSocket.readableEnded) {
+        clientSocket.destroy();
+        return;
+      }
 
       // 5. Determinar puerto de destino seguro (local 127.0.0.1)
       const targetPort = parseTarget(realHost, defaultSshPort);
 
       // 6. Conexión rápida a SSH / Dropbear local (sin timeout corto para preservar túneles SSH en reposo)
       const sshSocket = net.createConnection({ port: targetPort, host: '127.0.0.1' }, () => {
-        if (clientSocket.destroyed) {
+        if (clientSocket.destroyed || clientSocket.readableEnded) {
           sshSocket.destroy();
+          clientSocket.destroy();
           return;
         }
         sshSocket.setNoDelay(true);

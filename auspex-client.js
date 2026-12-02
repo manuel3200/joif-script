@@ -382,9 +382,14 @@ function createAuspexClient({
   async function handleTelemetryAck(msg) {
     if (msg.node_id && msg.node_id !== serverId) return { ok: false, reason: 'WRONG_NODE' };
     if (!inFlightTelemetry) return { ok: true, handled: 'TELEMETRY_ACK_NOOP' };
-    const matchesEvent = !msg.event_id || msg.event_id === inFlightTelemetry.event_id;
-    const matchesSeq = msg.node_sequence === undefined || msg.node_sequence === null || Number(msg.node_sequence) === Number(inFlightTelemetry.node_sequence);
-    if (!matchesEvent && !matchesSeq) return { ok: false, reason: 'TELEMETRY_ACK_MISMATCH' };
+    const eventMismatch = Boolean(msg.event_id && inFlightTelemetry.event_id && msg.event_id !== inFlightTelemetry.event_id);
+    const seqMismatch = msg.node_sequence !== undefined && msg.node_sequence !== null &&
+      inFlightTelemetry.node_sequence !== undefined && inFlightTelemetry.node_sequence !== null &&
+      Number(msg.node_sequence) !== Number(inFlightTelemetry.node_sequence);
+    const missingBoth = !msg.event_id && (msg.node_sequence === undefined || msg.node_sequence === null);
+    if (eventMismatch || seqMismatch || missingBoth) {
+      return { ok: false, reason: 'MISMATCHED_TELEMETRY_ACK' };
+    }
 
     const appliedOk = msg.applied === true ||
       (typeof msg.applied === 'number' && Number.isFinite(msg.applied) && msg.applied >= 0) ||
@@ -464,7 +469,10 @@ function createAuspexClient({
 
   async function applySyncSnapshot(msg) {
     const now = nowFn();
-    const rawList = Array.isArray(msg.users) ? msg.users : [];
+    if (!Array.isArray(msg.users)) {
+      return { ok: false, reason: 'INVALID_SNAPSHOT_USERS' };
+    }
+    const rawList = msg.users;
     const validActive = [];
     for (const raw of rawList) {
       try {
@@ -536,9 +544,12 @@ function createAuspexClient({
 
         // 3. Fijar chage -E de respaldo (+2d para cortas) y desbloquear (excepto cuentas localmente en quota_exhausted)
         for (const u of validActive) {
-          const chageDate = security.computeChageDate(u.expMs, now);
-          await runSys('sudo', ['-n', 'chage', '-E', chageDate, '--', u.username]);
-          if (!keepQuotaExhaustedSet.has(u.username.toLowerCase())) {
+          if (keepQuotaExhaustedSet.has(u.username.toLowerCase())) {
+            await runSys('sudo', ['-n', 'chage', '-E', '0', '--', u.username]);
+            try { await runSys('sudo', ['-n', 'usermod', '-L', '--', u.username]); } catch (_) {}
+          } else {
+            const chageDate = security.computeChageDate(u.expMs, now);
+            await runSys('sudo', ['-n', 'chage', '-E', chageDate, '--', u.username]);
             try { await runSys('sudo', ['-n', 'usermod', '-U', '--', u.username]); } catch (_) {}
           }
         }
@@ -600,7 +611,7 @@ function createAuspexClient({
         }
 
         const found = await db.query(
-          'SELECT id, user_id, COALESCE(entity_version, 1) AS entity_version, username FROM users WHERE username = ? COLLATE NOCASE LIMIT 1',
+          'SELECT id, user_id, COALESCE(entity_version, 1) AS entity_version, username, status, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes FROM users WHERE username = ? COLLATE NOCASE LIMIT 1',
           [uname]
         );
         const localRow = found.rowCount > 0 ? found.rows[0] : null;
@@ -631,13 +642,25 @@ function createAuspexClient({
           if (typeof security.clearMultiloginLock === 'function') security.clearMultiloginLock(uname);
         } else {
           const u = sanitizeIncomingUser(rawUser);
+          const keepQuotaExhausted = Boolean(
+            localRow &&
+            localRow.status === 'quota_exhausted' &&
+            u.quotaBytes > 0 &&
+            Number(localRow.bytes_used || 0) >= u.quotaBytes
+          );
+          const effectiveStatus = keepQuotaExhausted ? 'quota_exhausted' : 'active';
           // Paso 4b: Materializar cuenta Linux bajo Mutex
           if (process.platform === 'linux' || system) {
             await ensureLinuxUserExists(u.username, null);
             const chArgs = u.isHashed ? ['-n', 'chpasswd', '-e'] : ['-n', 'chpasswd'];
             await runSys('sudo', chArgs, `${u.username}:${u.passHash}\n`);
-            await runSys('sudo', ['-n', 'chage', '-E', security.computeChageDate(u.expMs, now), '--', u.username]);
-            try { await runSys('sudo', ['-n', 'usermod', '-U', '--', u.username]); } catch (_) {}
+            if (keepQuotaExhausted) {
+              await runSys('sudo', ['-n', 'chage', '-E', '0', '--', u.username]);
+              try { await runSys('sudo', ['-n', 'usermod', '-L', '--', u.username]); } catch (_) {}
+            } else {
+              await runSys('sudo', ['-n', 'chage', '-E', security.computeChageDate(u.expMs, now), '--', u.username]);
+              try { await runSys('sudo', ['-n', 'usermod', '-U', '--', u.username]); } catch (_) {}
+            }
           }
           // Paso 3b: Upsert atómico en SQLite evitando SQLITE_CONSTRAINT: UNIQUE y usuarios fantasma
           const expIso = new Date(u.expMs).toISOString();
@@ -646,7 +669,7 @@ function createAuspexClient({
           if (localRow && localRow.username && localRow.username !== u.username) {
             await db.query(
               `UPDATE users SET password = ?, hwid = ?, expiration_date = ?, expires_at_ms = ?, max_connections = ?, data_limit_bytes = ?, user_id = ?, entity_version = ?, tier = ?, status = ?${shouldClearLock ? ', multilogin_locked_until_ms = 0' : ''} WHERE id = ?`,
-              [u.passHash, u.hwid, expIso, u.expMs, u.maxConn, u.quotaBytes, u.userId, u.entityVersion, u.tier, 'active', localRow.id]
+              [u.passHash, u.hwid, expIso, u.expMs, u.maxConn, u.quotaBytes, u.userId, u.entityVersion, u.tier, effectiveStatus, localRow.id]
             );
           } else {
             await db.query(
@@ -667,7 +690,7 @@ function createAuspexClient({
                    WHEN excluded.entity_version > COALESCE(users.entity_version, 0) THEN 0
                    ELSE COALESCE(users.multilogin_locked_until_ms, 0)
                  END`,
-              [u.username, u.passHash, u.hwid, u.username, expIso, u.expMs, u.maxConn, u.quotaBytes, u.userId, u.entityVersion, u.tier, 'active']
+              [u.username, u.passHash, u.hwid, u.username, expIso, u.expMs, u.maxConn, u.quotaBytes, u.userId, u.entityVersion, u.tier, effectiveStatus]
             );
           }
           recordTombstone(u.userId, u.username, u.entityVersion);
@@ -720,7 +743,7 @@ function createAuspexClient({
       await persistTombstones();
     }
 
-    if (reason.startsWith('MULTILOGIN')) {
+    if (reason === 'MULTILOGIN_PINGPONG_LOCK' || Number(msg.lock_duration_ms) > 0) {
       const durationMs = Number(msg.lock_duration_ms) > 0 ? Number(msg.lock_duration_ms) : 5 * 60 * 1000;
       const nowMs = nowFn();
       if (typeof security.setMultiloginLock === 'function') {
@@ -768,9 +791,11 @@ function createAuspexClient({
     if (!check.ok) return check;
 
     switch (msg.type) {
-      case 'SYNC_SNAPSHOT':
-        await applySyncSnapshot(msg);
+      case 'SYNC_SNAPSHOT': {
+        const snapRes = await applySyncSnapshot(msg);
+        if (snapRes && snapRes.ok === false) return snapRes;
         return { ok: true, handled: 'SYNC_SNAPSHOT' };
+      }
       case 'SYNC_DELTA':
         return applySyncDelta(msg);
       case 'TELEMETRY_ACK':

@@ -169,6 +169,9 @@ app.post('/api/users/:username/config', authMiddleware, async (req, res) => {
     const user = result.rows[0];
     if (!user) return res.status(404).json({ error: 'Cuenta inexistente.' });
     if (user.status !== 'active' || !Number.isFinite(Date.parse(user.expiration_date)) || Date.parse(user.expiration_date) <= Date.now()) return res.status(403).json({ error: 'Cuenta vencida o revocada.' });
+    if (security.isSha512Crypt(user.password) || String(user.password || '').startsWith('$6$')) {
+      return res.status(400).json({ error: 'Las cuentas sincronizadas no admiten exportación de archivo .joif.' });
+    }
     const nativeName = security.linuxName(user.username);
     const config = { schema_version: 1, protocol: 'ssh', server_string: host + ':22@' + nativeName + ':' + user.password, udpgw_ports: '7300', payload: '', sni_host: '', use_payload: false, use_ssl: false, is_locked: true, author_note: 'Cuenta SSH', hwid: user.hwid || '', use_hwid_auth: false, auth_user: nativeName, auth_pass: user.password };
     res.set('Cache-Control', 'no-store').json({ data: require('./joif').encrypt(config) });
@@ -231,10 +234,19 @@ app.post('/api/users', authMiddleware, async (req, res) => {
             created = true;
           } catch (_) {}
           let existsOnLinux = false;
+          let passwdLine = '';
           try {
-            await security.run('getent', ['passwd', account.nativeName]);
+            passwdLine = await security.run('getent', ['passwd', account.nativeName]);
             existsOnLinux = true;
           } catch (_) {}
+          if (existsOnLinux && !created) {
+            const uid = Number(String(passwdLine || '').trim().split(':')[2]);
+            if (!(Number.isInteger(uid) && uid >= 1000 && uid < 65534)) {
+              const sysErr = new Error('Nombre de usuario reservado por el sistema operativo.');
+              sysErr.statusCode = 403;
+              throw sysErr;
+            }
+          }
           if (!existsOnLinux && !created) throw err;
         }
         const chpasswdArgs = account.isHashed ? ['-n', 'chpasswd', '-e'] : ['-n', 'chpasswd'];
@@ -250,6 +262,9 @@ app.post('/api/users', authMiddleware, async (req, res) => {
   } catch (e) {
     if (created) {
       try { await withLinuxMutex(() => security.run('sudo', ['-n', 'userdel', '-f', '--', account.nativeName])); } catch (_) { console.error('Requiere reconciliar cuenta Linux después de un alta fallida.'); }
+    }
+    if (e && e.statusCode === 403) {
+      return res.status(403).json({ error: e.message });
     }
     return sendInternalError(res, 'POST /api/users', e);
   }

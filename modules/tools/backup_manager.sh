@@ -48,7 +48,7 @@ while true; do
                 pause; continue
             fi
             echo ""
-            local idx=1
+            idx=1
             for f in "${files[@]}"; do
                 echo -e "  ${green}[${idx}]${plain} $(basename "$f") ${gray}($(du -h "$f" | cut -f1))${plain}"
                 ((idx++))
@@ -59,11 +59,17 @@ while true; do
                 TARGET_FILE="${files[$((sel_idx - 1))]}"
                 read -r -p "$(echo -e "${yellow}¿Confirmas sobrescribir la base de datos actual? [s/N]: ${plain}")" confirm_r
                 if [[ "$confirm_r" =~ ^[SsYy]$ ]]; then
-                    systemctl stop joif 2>/dev/null || true
+                    was_proxy=0
+                    was_limitador=0
+                    systemctl is-active --quiet joif-proxy 2>/dev/null && was_proxy=1
+                    systemctl is-active --quiet joif-limitador 2>/dev/null && was_limitador=1
+                    systemctl stop joif joif-proxy joif-limitador 2>/dev/null || true
                     rm -f "${DB_FILE}-wal" "${DB_FILE}-shm"
                     cp -f "$TARGET_FILE" "$DB_FILE"
                     chmod 600 "$DB_FILE"
                     systemctl restart joif 2>/dev/null || true
+                    [ "$was_proxy" -eq 1 ] && systemctl restart joif-proxy 2>/dev/null || true
+                    [ "$was_limitador" -eq 1 ] && systemctl restart joif-limitador 2>/dev/null || true
                     echo -e "\n  ${green}✔ Base de datos restaurada con éxito.${plain}"
                 else
                     echo -e "\n  ${yellow}Operación cancelada.${plain}"

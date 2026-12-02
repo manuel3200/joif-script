@@ -496,3 +496,51 @@ test('VPS-19: proxy drops oversized header (>16KB) and does not open orphan SSH 
   await new Promise((res) => setTimeout(res, 40));
   assert.equal(sshConnections, 0);
 });
+
+test('proxy blocks LF-LF + CRLF-CRLF HTTP request smuggling and supports TCP half-close (client.end())', async (t) => {
+  const http = require('node:http');
+  const receivedPaths = [];
+  const mockApi = http.createServer((req, res) => {
+    receivedPaths.push(req.url);
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
+    res.end(JSON.stringify({ ok: true, path: req.url }));
+  });
+  const apiPort = await new Promise((res) => mockApi.listen(0, '127.0.0.1', () => res(mockApi.address().port)));
+  const proxy = createProxyServer({
+    apiPort,
+    managed: true,
+    proxyIpSecret: 'secret-smuggling-halfclose-32chars'
+  });
+  const proxyPort = await new Promise((res) => proxy.listen(0, '127.0.0.1', () => res(proxy.address().port)));
+  t.after(() => { proxy.close(); mockApi.close(); });
+
+  // 1. Smuggling: GET /health...\n\nGET /api/users...\r\n\r\n debe cortar en el primer \n\n y NO pasar /api/users
+  const smuggleResp = await new Promise((resolve) => {
+    const c = net.createConnection({ port: proxyPort, host: '127.0.0.1' });
+    let out = '';
+    c.on('connect', () => {
+      c.write('GET /health HTTP/1.1\nHost: node\n\nGET /api/users HTTP/1.1\r\nHost: node\r\n\r\n');
+    });
+    c.on('data', (d) => { out += d.toString(); });
+    c.on('close', () => resolve(out));
+    c.on('error', () => resolve(out));
+  });
+  assert.ok(smuggleResp.startsWith('HTTP/1.1 200 OK'), `Esperaba 200 OK, recibió: ${smuggleResp.slice(0, 60)}`);
+  assert.ok(smuggleResp.includes('"/health"'));
+  assert.ok(!smuggleResp.includes('/api/users'));
+  assert.deepEqual(receivedPaths, ['/health']);
+
+  // 2. TCP half-close: cliente envía GET /health y hace client.end() inmediatamente -> recibe 200 OK completo
+  const halfCloseResp = await new Promise((resolve) => {
+    const c = net.createConnection({ port: proxyPort, host: '127.0.0.1' });
+    let out = '';
+    c.on('connect', () => {
+      c.end('GET /health HTTP/1.1\r\nHost: node\r\n\r\n');
+    });
+    c.on('data', (d) => { out += d.toString(); });
+    c.on('close', () => resolve(out));
+    c.on('error', () => resolve(out));
+  });
+  assert.ok(halfCloseResp.startsWith('HTTP/1.1 200 OK'), `Esperaba 200 OK en half-close, recibió: ${halfCloseResp.slice(0, 60)}`);
+  assert.ok(halfCloseResp.includes('{"ok":true,"path":"/health"}'));
+});

@@ -46,9 +46,11 @@ is_valid_port_spec() {
     local spec="$1"
     [[ "$spec" =~ ^[0-9]{1,5}(:[0-9]{1,5})?$ ]] || return 1
     local p1="${spec%%:*}" p2="${spec##*:}"
-    (( p1 >= 1 && p1 <= 65535 && p2 >= 1 && p2 <= 65535 && p1 <= p2 )) || return 1
+    [[ "$p1" =~ ^[0-9]+$ && "$p2" =~ ^[0-9]+$ ]] || return 1
+    local n1=$((10#$p1)) n2=$((10#$p2))
+    (( n1 >= 1 && n1 <= 65535 && n2 >= 1 && n2 <= 65535 && n1 <= n2 )) || return 1
     # Nunca permitir bloquear SSH 22 por accidente
-    if (( p1 <= 22 && p2 >= 22 )); then
+    if (( n1 <= 22 && n2 >= 22 )); then
         return 2
     fi
     return 0
@@ -141,7 +143,10 @@ save_fw_conf() {
     {
         printf 'BLOCK_TORRENT=%s\n' "${BLOCK_TORRENT:-0}"
         printf 'BLOCK_SPAM=%s\n' "${BLOCK_SPAM:-0}"
+        printf 'BLOCK_SMTP=%s\n' "${BLOCK_SMTP:-0}"
+        printf 'BLOCK_ICMP=%s\n' "${BLOCK_ICMP:-0}"
         printf 'BLOCK_SSRF=%s\n' "${BLOCK_SSRF:-1}"
+        printf 'ALLOW_OCI_VCN_DNS=%s\n' "${ALLOW_OCI_VCN_DNS:-0}"
         printf 'CUSTOM_PORTS="%s"\n' "${CUSTOM_PORTS:-}"
         printf 'CUSTOM_KEYWORDS="%s"\n' "${CUSTOM_KEYWORDS:-}"
     } > "$FW_CONF"
