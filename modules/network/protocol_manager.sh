@@ -19,15 +19,34 @@ liberar_puerto_80() {
 
     local pids=""
     if command -v lsof >/dev/null 2>&1; then
-        pids=$(lsof -t -i:80 2>/dev/null || true)
+        pids=$(lsof -t -nP -iTCP:80 -sTCP:LISTEN 2>/dev/null || true)
+    elif command -v ss >/dev/null 2>&1; then
+        pids=$(ss -tlpn 'sport = :80' 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u || true)
     elif command -v fuser >/dev/null 2>&1; then
         pids=$(fuser 80/tcp 2>/dev/null || true)
     fi
 
+    local p
     for p in $pids; do
-        [ -z "$p" ] && continue
-        local unit
-        unit=$(systemctl status "$p" 2>/dev/null | grep -oE '[a-zA-Z0-9_.-]+\.service' | head -n1)
+        [[ "$p" =~ ^[0-9]+$ ]] || continue
+        local comm="" exe_path="" exe_base="" unit=""
+        comm=$(ps -p "$p" -o comm= 2>/dev/null | tr -d '[:space:]' || true)
+        exe_path=$(readlink -f "/proc/${p}/exe" 2>/dev/null || true)
+        exe_base="${exe_path##*/}"
+        case "$comm" in
+            sshd|sshd-session) continue ;;
+        esac
+        case "$exe_base" in
+            sshd|sshd-session) continue ;;
+        esac
+
+        unit=$(systemctl status "$p" 2>/dev/null | grep -oE '[a-zA-Z0-9_.-]+\.service' | head -n1 || true)
+        case "$unit" in
+            ssh.service|sshd.service|joif.service)
+                continue
+                ;;
+        esac
+
         if [ -n "$unit" ] && [ "$unit" != "joif-proxy.service" ]; then
             systemctl stop "$unit" 2>/dev/null || true
             systemctl disable "$unit" 2>/dev/null || true
@@ -36,7 +55,6 @@ liberar_puerto_80() {
     done
 
     pkill -9 -f "PDirect|P3Direct|PPub|PPriv|wsproxy|epro|proxy\.js" 2>/dev/null || true
-    command -v fuser >/dev/null 2>&1 && fuser -k -9 80/tcp >/dev/null 2>&1 || true
 
     for _ in 1 2 3 4 5; do
         if ! ss -tlpn 2>/dev/null | grep -qE '(:80[[:space:]]|:80$)'; then
@@ -74,12 +92,18 @@ aplicar_ws_proxy() {
     local node_bin
     node_bin=$(command -v node 2>/dev/null || echo "/usr/bin/node")
 
-    liberar_puerto_80
-
     local exec_cmd="${node_bin} /root/joif-core/proxy.js --ports ${ports_csv} --target 22"
+    local v2path_re='^/[A-Za-z0-9._/-]{1,64}$'
     if [ -n "$v2_port" ] && [ "$v2_port" != "0" ]; then
-        exec_cmd+=" --v2ray-port ${v2_port} --v2ray-path ${v2_path:-/v2ray}"
+        v2_path="${v2_path:-/v2ray}"
+        if [[ ! "$v2_path" =~ $v2path_re ]]; then
+            echo -e " ${red}✖ Ruta WebSocket V2Ray inválida ('${v2_path}'). Operación cancelada.${plain}"
+            return 1
+        fi
+        exec_cmd+=" --v2ray-port ${v2_port} --v2ray-path ${v2_path}"
     fi
+
+    liberar_puerto_80
 
     cat << EOF > /etc/systemd/system/joif-proxy.service
 [Unit]
@@ -103,8 +127,10 @@ EOF
     systemctl enable joif-proxy >/dev/null 2>&1
     systemctl restart joif-proxy
 
-    local IFS=','
-    for p in $ports_csv; do
+    local -a _ports_arr=()
+    IFS=',' read -ra _ports_arr <<< "$ports_csv"
+    local p
+    for p in "${_ports_arr[@]}"; do
         [[ "$p" =~ ^[0-9]+$ ]] && ensure_firewall_port "$p" "tcp"
     done
     persist_firewall
@@ -122,7 +148,7 @@ gestionar_ws_proxy() {
         ui_title "PROXY WEBSOCKET MULTI-PUERTO + PANEL /panel"
         echo -e "  ${white}Estado        :${plain} ${st_badge}"
         echo -e "  ${white}Puertos TCP   :${plain} ${cyan}${cur_ports}${plain} ${gray}(por defecto: 80)${plain}"
-        echo -e "  ${white}Panel en :80  :${plain} ${cyan}http://$(get_public_ip)/panel/${plain}"
+        echo -e "  ${white}Panel en :80  :${plain} ${cyan}http://$(get_cached_public_ip)/panel/${plain}"
         if [ "$cur_v2p" != "0" ] && [ -n "$cur_v2p" ]; then
             echo -e "  ${white}Desvío V2Ray  :${plain} ${green}${cur_v2path} -> 127.0.0.1:${cur_v2p}${plain}"
         else
@@ -176,6 +202,11 @@ gestionar_ws_proxy() {
                     read -r -p "$(echo -e "  ${green}► Ruta WebSocket [${cur_v2path}]: ${plain}")" new_v2path
                     new_v2path="${new_v2path:-$cur_v2path}"
                     [[ "$new_v2path" != /* ]] && new_v2path="/${new_v2path}"
+                    local v2path_re='^/[A-Za-z0-9._/-]{1,64}$'
+                    if [[ ! "$new_v2path" =~ $v2path_re ]]; then
+                        echo -e "  ${red}✖ Ruta WebSocket inválida (permitido: ^/[A-Za-z0-9._/-]{1,64}\$).${plain}"
+                        pause; continue
+                    fi
                     set_env_val "V2RAY_PATH" "$new_v2path"
                 else
                     new_v2path="$cur_v2path"
@@ -368,32 +399,38 @@ mostrar_estado_protocolos() {
     pause
 }
 
-while true; do
-    draw_header
-    fw_badge="${red}[OFF]${plain}"
-    if (iptables -C OUTPUT -j JOIF_FW_TORRENT || iptables -C OUTPUT -j JOIF_FW_SPAM || iptables -C OUTPUT -j JOIF_FW_CUSTOM) >/dev/null 2>&1; then
-        fw_badge="${green}[ON]${plain}"
-    fi
-    ws_ports_lbl=$(get_env_val "PROXY_PORTS" "80")
+menu_protocolos() {
+    while true; do
+        draw_header
+        fw_badge="${red}[OFF]${plain}"
+        if (iptables -C OUTPUT -j JOIF_FW_TORRENT || iptables -C OUTPUT -j JOIF_FW_SPAM || iptables -C OUTPUT -j JOIF_FW_CUSTOM) >/dev/null 2>&1; then
+            fw_badge="${green}[ON]${plain}"
+        fi
+        ws_ports_lbl=$(get_env_val "PROXY_PORTS" "80")
 
-    echo -e "  ${yellow}PROTOCOLOS VPN Y TÚNELES${plain}"
-    ui_subline
-    echo -e "  ${green}[1]${plain} Proxy WebSocket Multi-Puerto + /panel ${cyan}[:${ws_ports_lbl}]${plain}"
-    echo -e "  ${green}[2]${plain} BadVPN UDP-GW (Puertos 7300 y 7200)"
-    echo -e "  ${green}[3]${plain} SSL / TLS Stunnel (Puerto 443 -> WS 80)"
-    echo -e "  ${green}[4]${plain} Firewall Anti-Torrent & Anti-SPAM   ${fw_badge}"
-    echo -e "  ${green}[5]${plain} Estado de protocolos en vivo"
-    echo -e "  ${red}[0]${plain} Volver al menú principal"
-    ui_line
-    read -r -p "$(echo -e "${white}Selecciona una opción: ${plain}")" opt_prot
+        echo -e "  ${yellow}PROTOCOLOS VPN Y TÚNELES${plain}"
+        ui_subline
+        echo -e "  ${green}[1]${plain} Proxy WebSocket Multi-Puerto + /panel ${cyan}[:${ws_ports_lbl}]${plain}"
+        echo -e "  ${green}[2]${plain} BadVPN UDP-GW (Puertos 7300 y 7200)"
+        echo -e "  ${green}[3]${plain} SSL / TLS Stunnel (Puerto 443 -> WS 80)"
+        echo -e "  ${green}[4]${plain} Firewall Anti-Torrent & Anti-SPAM   ${fw_badge}"
+        echo -e "  ${green}[5]${plain} Estado de protocolos en vivo"
+        echo -e "  ${red}[0]${plain} Volver al menú principal"
+        ui_line
+        read -r -p "$(echo -e "${white}Selecciona una opción: ${plain}")" opt_prot
 
-    case "$opt_prot" in
-        1) gestionar_ws_proxy ;;
-        2) gestionar_badvpn ;;
-        3) gestionar_stunnel ;;
-        4) bash "${SCRIPT_DIR}/firewall_manager.sh" ;;
-        5) mostrar_estado_protocolos ;;
-        0|00) break ;;
-        *) echo -e "  ${red}Opción inválida.${plain}"; sleep 1 ;;
-    esac
-done
+        case "$opt_prot" in
+            1) gestionar_ws_proxy ;;
+            2) gestionar_badvpn ;;
+            3) gestionar_stunnel ;;
+            4) bash "${SCRIPT_DIR}/firewall_manager.sh" ;;
+            5) mostrar_estado_protocolos ;;
+            0|00) break ;;
+            *) echo -e "  ${red}Opción inválida.${plain}"; sleep 1 ;;
+        esac
+    done
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    menu_protocolos "$@"
+fi

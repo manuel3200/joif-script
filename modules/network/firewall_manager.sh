@@ -42,26 +42,109 @@ white="${white:-\033[1;37m}"
 gray="${gray:-\033[0;90m}"
 plain="${plain:-\033[0m}"
 
+is_valid_port_spec() {
+    local spec="$1"
+    [[ "$spec" =~ ^[0-9]{1,5}(:[0-9]{1,5})?$ ]] || return 1
+    local p1="${spec%%:*}" p2="${spec##*:}"
+    (( p1 >= 1 && p1 <= 65535 && p2 >= 1 && p2 <= 65535 && p1 <= p2 )) || return 1
+    # Nunca permitir bloquear SSH 22 por accidente
+    if (( p1 <= 22 && p2 >= 22 )); then
+        return 2
+    fi
+    return 0
+}
+
+is_valid_keyword() {
+    local kw="$1"
+    local kw_re='^[A-Za-z0-9._:-]{1,64}$'
+    [[ "$kw" =~ $kw_re ]]
+}
+
 load_fw_conf() {
     BLOCK_TORRENT=0
     BLOCK_SPAM=0
+    BLOCK_SMTP=0
+    BLOCK_ICMP=0
     BLOCK_SSRF=1
+    ALLOW_OCI_VCN_DNS=0
     CUSTOM_PORTS=""
     CUSTOM_KEYWORDS=""
-    if [ -f "$FW_CONF" ]; then
-        # shellcheck disable=SC1090
-        source "$FW_CONF" 2>/dev/null || true
-    fi
+    [ -f "$FW_CONF" ] || return 0
+
+    local k v
+    while IFS='=' read -r k v || [ -n "${k:-}" ]; do
+        k="${k%$'\r'}"
+        v="${v%$'\r'}"
+        k="${k#"${k%%[![:space:]]*}"}"
+        k="${k%"${k##*[![:space:]]}"}"
+        [ -z "$k" ] && continue
+        [[ "$k" == \#* ]] && continue
+
+        if [[ ${#v} -ge 2 && "${v:0:1}" == '"' && "${v: -1}" == '"' ]]; then
+            v="${v:1:${#v}-2}"
+        elif [[ ${#v} -ge 2 && "${v:0:1}" == "'" && "${v: -1}" == "'" ]]; then
+            v="${v:1:${#v}-2}"
+        fi
+
+        case "$k" in
+            BLOCK_TORRENT)
+                [[ "$v" == "0" || "$v" == "1" ]] && BLOCK_TORRENT="$v"
+                ;;
+            BLOCK_SPAM)
+                [[ "$v" == "0" || "$v" == "1" ]] && BLOCK_SPAM="$v"
+                ;;
+            BLOCK_SMTP)
+                [[ "$v" == "0" || "$v" == "1" ]] && BLOCK_SMTP="$v"
+                ;;
+            BLOCK_ICMP)
+                [[ "$v" == "0" || "$v" == "1" ]] && BLOCK_ICMP="$v"
+                ;;
+            BLOCK_SSRF)
+                [[ "$v" == "0" || "$v" == "1" ]] && BLOCK_SSRF="$v"
+                ;;
+            ALLOW_OCI_VCN_DNS)
+                [[ "$v" == "0" || "$v" == "1" ]] && ALLOW_OCI_VCN_DNS="$v"
+                ;;
+            CUSTOM_PORTS)
+                local -a _raw_ports=()
+                local _clean_ports="" _p
+                if [ -n "$v" ]; then
+                    IFS=',' read -ra _raw_ports <<< "$v"
+                    for _p in "${_raw_ports[@]}"; do
+                        [ -z "$_p" ] && continue
+                        if is_valid_port_spec "$_p"; then
+                            _clean_ports="${_clean_ports:+${_clean_ports},}${_p}"
+                        fi
+                    done
+                fi
+                CUSTOM_PORTS="$_clean_ports"
+                ;;
+            CUSTOM_KEYWORDS)
+                local -a _raw_kws=()
+                local _clean_kws="" _kw
+                if [ -n "$v" ]; then
+                    IFS='|' read -ra _raw_kws <<< "$v"
+                    for _kw in "${_raw_kws[@]}"; do
+                        [ -z "$_kw" ] && continue
+                        if is_valid_keyword "$_kw"; then
+                            _clean_kws="${_clean_kws:+${_clean_kws}|}${_kw}"
+                        fi
+                    done
+                fi
+                CUSTOM_KEYWORDS="$_clean_kws"
+                ;;
+        esac
+    done < "$FW_CONF"
 }
 
 save_fw_conf() {
-    cat << EOF > "$FW_CONF"
-BLOCK_TORRENT=${BLOCK_TORRENT:-0}
-BLOCK_SPAM=${BLOCK_SPAM:-0}
-BLOCK_SSRF=${BLOCK_SSRF:-1}
-CUSTOM_PORTS="${CUSTOM_PORTS:-}"
-CUSTOM_KEYWORDS="${CUSTOM_KEYWORDS:-}"
-EOF
+    {
+        printf 'BLOCK_TORRENT=%s\n' "${BLOCK_TORRENT:-0}"
+        printf 'BLOCK_SPAM=%s\n' "${BLOCK_SPAM:-0}"
+        printf 'BLOCK_SSRF=%s\n' "${BLOCK_SSRF:-1}"
+        printf 'CUSTOM_PORTS="%s"\n' "${CUSTOM_PORTS:-}"
+        printf 'CUSTOM_KEYWORDS="%s"\n' "${CUSTOM_KEYWORDS:-}"
+    } > "$FW_CONF"
     chmod 600 "$FW_CONF" 2>/dev/null || true
 }
 
@@ -210,17 +293,23 @@ apply_fw_rules() {
         if [ -n "${CUSTOM_PORTS:-}" ] || [ -n "${CUSTOM_KEYWORDS:-}" ]; then
             ensure_chain_linked "$bin" "$CHAIN_CUSTOM"
             if [ -n "${CUSTOM_PORTS:-}" ]; then
-                local IFS=','
-                for p in $CUSTOM_PORTS; do
+                local -a ports_arr=()
+                IFS=',' read -ra ports_arr <<< "$CUSTOM_PORTS"
+                local p
+                for p in "${ports_arr[@]}"; do
                     [ -z "$p" ] && continue
+                    is_valid_port_spec "$p" || continue
                     "$bin" -A "$CHAIN_CUSTOM" -p tcp --dport "$p" -j DROP 2>/dev/null || true
                     "$bin" -A "$CHAIN_CUSTOM" -p udp --dport "$p" -j DROP 2>/dev/null || true
                 done
             fi
             if [ -n "${CUSTOM_KEYWORDS:-}" ] && [ "$str_ok" -eq 1 ]; then
-                local IFS='|'
-                for kw in $CUSTOM_KEYWORDS; do
+                local -a kw_arr=()
+                IFS='|' read -ra kw_arr <<< "$CUSTOM_KEYWORDS"
+                local kw
+                for kw in "${kw_arr[@]}"; do
                     [ -z "$kw" ] && continue
+                    is_valid_keyword "$kw" || continue
                     "$bin" -A "$CHAIN_CUSTOM" -m string --algo bm --icase --string "$kw" -j DROP 2>/dev/null || true
                 done
             fi
@@ -267,18 +356,6 @@ disable_fw_runtime() {
     done
 }
 
-is_valid_port_spec() {
-    local spec="$1"
-    [[ "$spec" =~ ^[0-9]{1,5}(:[0-9]{1,5})?$ ]] || return 1
-    local p1="${spec%%:*}" p2="${spec##*:}"
-    (( p1 >= 1 && p1 <= 65535 && p2 >= 1 && p2 <= 65535 && p1 <= p2 )) || return 1
-    # Nunca permitir bloquear SSH 22 por accidente
-    if (( p1 <= 22 && p2 >= 22 )); then
-        return 2
-    fi
-    return 0
-}
-
 count_blocked_packets() {
     local chain="$1"
     iptables -L "$chain" -nvx 2>/dev/null | awk 'NR>2 && $3=="DROP" {sum+=$1} END {print sum+0}'
@@ -321,8 +398,10 @@ show_blocked_list() {
 
     echo -e "\n  ${yellow}Palabras clave / dominios personalizados:${plain}"
     if [ -n "${CUSTOM_KEYWORDS:-}" ]; then
-        local IFS='|' i=1
-        for kw in $CUSTOM_KEYWORDS; do
+        local -a kw_arr=()
+        local kw i=1
+        IFS='|' read -ra kw_arr <<< "$CUSTOM_KEYWORDS"
+        for kw in "${kw_arr[@]}"; do
             [ -z "$kw" ] && continue
             echo -e "    ${green}[$i]${plain} ${white}${kw}${plain}"
             i=$((i + 1))
@@ -376,9 +455,10 @@ remove_custom_port() {
         pause; return
     fi
 
-    local IFS=',' i=1
-    local -a arr=()
-    for p in $CUSTOM_PORTS; do
+    local -a ports_raw=() arr=()
+    local p i=1
+    IFS=',' read -ra ports_raw <<< "$CUSTOM_PORTS"
+    for p in "${ports_raw[@]}"; do
         [ -z "$p" ] && continue
         arr+=("$p")
         echo -e "  ${green}[$i]${plain} Puerto ${cyan}${p}${plain}"
@@ -408,9 +488,13 @@ add_custom_keyword() {
         echo -e "  ${red}✖ Tu kernel no soporta el módulo xt_string para filtrado por texto.${plain}"
         pause; return
     fi
-    echo -e "  ${gray}Ejemplo: thepiratebay.org, utorrent, etc. (mínimo 3 caracteres)${plain}\n"
+    echo -e "  ${gray}Ejemplo: thepiratebay.org, utorrent, etc. (3-64 chars: A-Z a-z 0-9 . _ : -)${plain}\n"
     read -r -p "$(echo -e "  ${green}► Palabra clave o dominio a bloquear: ${plain}")" kw
-    kw=$(echo "$kw" | tr -d '|"\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    kw="${kw%$'\r'}"
+    if ! is_valid_keyword "$kw"; then
+        echo -e "  ${red}✖ Palabra clave inválida. Permitido únicamente [A-Za-z0-9._:-] (1-64 caracteres, sin espacios ni símbolos especiales).${plain}"
+        pause; return
+    fi
     if [ "${#kw}" -lt 3 ]; then
         echo -e "  ${red}✖ Debe tener al menos 3 caracteres para evitar falsos positivos.${plain}"
         pause; return
@@ -436,9 +520,10 @@ remove_custom_keyword() {
         pause; return
     fi
 
-    local IFS='|' i=1
-    local -a arr=()
-    for kw in $CUSTOM_KEYWORDS; do
+    local -a kw_raw=() arr=()
+    local kw i=1
+    IFS='|' read -ra kw_raw <<< "$CUSTOM_KEYWORDS"
+    for kw in "${kw_raw[@]}"; do
         [ -z "$kw" ] && continue
         arr+=("$kw")
         echo -e "  ${green}[$i]${plain} ${white}${kw}${plain}"
@@ -534,39 +619,41 @@ show_fw_menu() {
 # =========================================================================
 # Punto de entrada CLI / Systemd / Menú Interactivo
 # =========================================================================
-case "${1:-}" in
-    --apply)
-        apply_fw_rules
-        ;;
-    --enable-default)
-        load_fw_conf
-        BLOCK_TORRENT=1
-        BLOCK_SPAM=1
-        BLOCK_SSRF=1
-        save_fw_conf
-        apply_fw_rules
-        ;;
-    --disable-runtime)
-        disable_fw_runtime
-        ;;
-    --disable-all)
-        disable_fw_runtime
-        systemctl stop joif-firewall.service >/dev/null 2>&1 || true
-        systemctl disable joif-firewall.service >/dev/null 2>&1 || true
-        rm -f "$FW_SERVICE" "$FW_CONF" "$FW_BIN"
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        ;;
-    --status)
-        load_fw_conf
-        if [ "${BLOCK_TORRENT:-0}" = "1" ] || [ "${BLOCK_SPAM:-0}" = "1" ] || [ -n "${CUSTOM_PORTS:-}" ] || [ -n "${CUSTOM_KEYWORDS:-}" ]; then
-            echo "ON"
-            exit 0
-        else
-            echo "OFF"
-            exit 1
-        fi
-        ;;
-    *)
-        show_fw_menu
-        ;;
-esac
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    case "${1:-}" in
+        --apply)
+            apply_fw_rules
+            ;;
+        --enable-default)
+            load_fw_conf
+            BLOCK_TORRENT=1
+            BLOCK_SPAM=1
+            BLOCK_SSRF=1
+            save_fw_conf
+            apply_fw_rules
+            ;;
+        --disable-runtime)
+            disable_fw_runtime
+            ;;
+        --disable-all)
+            disable_fw_runtime
+            systemctl stop joif-firewall.service >/dev/null 2>&1 || true
+            systemctl disable joif-firewall.service >/dev/null 2>&1 || true
+            rm -f "$FW_SERVICE" "$FW_CONF" "$FW_BIN"
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            ;;
+        --status)
+            load_fw_conf
+            if [ "${BLOCK_TORRENT:-0}" = "1" ] || [ "${BLOCK_SPAM:-0}" = "1" ] || [ -n "${CUSTOM_PORTS:-}" ] || [ -n "${CUSTOM_KEYWORDS:-}" ]; then
+                echo "ON"
+                exit 0
+            else
+                echo "OFF"
+                exit 1
+            fi
+            ;;
+        *)
+            show_fw_menu
+            ;;
+    esac
+fi

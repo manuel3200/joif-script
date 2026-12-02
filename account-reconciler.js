@@ -29,14 +29,35 @@ async function removeLinuxAccount(system, name) {
   }
 }
 
+async function lockLinuxAccount(system, name) {
+  await system('sudo', ['-n', 'usermod', '-L', '--', name]);
+  await system('sudo', ['-n', 'chage', '-E', '0', '--', name]);
+  try { await system('sudo', ['-n', 'pkill', '-KILL', '-u', name]); } catch (e) { if (e.exitCode !== 1 && e.exitCode !== 2) throw e; }
+}
+
+async function reloadAccount(db, account) {
+  const res = await db.query(
+    'SELECT id, status, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes FROM users WHERE id = ? LIMIT 1',
+    [account.id]
+  );
+  if (!res || !Array.isArray(res.rows) || res.rows.length === 0) return null;
+  const exact = res.rows.find((r) => r.id === account.id);
+  if (exact) return exact;
+  if (res.rows.length === 1 && res.rows[0].id === undefined) return res.rows[0];
+  return null;
+}
+
 async function reconcileAccounts(db, system = security.run, now = Date.now()) {
   const { rows } = await db.query(
     "SELECT id, username, hwid, alias, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, status, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes, COALESCE(tier, 'VIP') AS tier FROM users"
   );
   const summary = { expired: 0, quota_exhausted: 0, missing: 0, errors: 0 };
   const withMutex = typeof security.linuxMutex === 'function' ? security.linuxMutex : (fn) => fn();
+  const isManaged = typeof security.getOperatingMode === 'function'
+    ? security.getOperatingMode(process.env) === 'MANAGED'
+    : false;
   let leaseExpired = false;
-  if (typeof db.getConfig === 'function') {
+  if (isManaged && typeof db.getConfig === 'function') {
     try {
       const leaseExpAt = Number(await db.getConfig('auspex_auth_lease_expires_at', '0'));
       const leaseFlag = (await db.getConfig('auspex_lease_expired', '0')) === '1';
@@ -65,30 +86,37 @@ async function reconcileAccounts(db, system = security.run, now = Date.now()) {
       const quotaExceeded = limitBytes > 0 && usedBytes >= limitBytes;
       const isDateExpired = expires <= now;
 
-      if (isDateExpired) {
-        // Corte exacto al segundo + eliminación de Linux para no acumular cuentas muertas en /etc/passwd
+      if (isDateExpired || account.status !== 'active' || quotaExceeded || leaseExpired) {
         await withMutex(async () => {
-          await removeLinuxAccount(system, name);
-        });
-        if (account.status === 'active') {
-          await db.query('UPDATE users SET status = ? WHERE id = ?', ['expired', account.id]);
-          summary.expired++;
-        }
-      } else if (account.status !== 'active' || quotaExceeded) {
-        // Cuenta revocada manualmente o con cuota agotada (ej. FREE en nodo ALL) pero fecha vigente: bloquear sin afectar otras cuentas
-        await withMutex(async () => {
-          await system('sudo', ['-n', 'usermod', '-L', '--', name]);
-          await system('sudo', ['-n', 'chage', '-E', '0', '--', name]);
-          try { await system('sudo', ['-n', 'pkill', '-KILL', '-u', name]); } catch (e) { if (e.exitCode !== 1 && e.exitCode !== 2) throw e; }
-        });
-        if (account.status === 'active' && quotaExceeded) {
-          await db.query('UPDATE users SET status = ? WHERE id = ?', ['quota_exhausted', account.id]);
-          summary.quota_exhausted++;
-        }
-      } else if (leaseExpired) {
-        // Lease offline vencido: bloquear únicamente nuevos logins (usermod -L) sin matar sesiones SSH activas
-        await withMutex(async () => {
-          await system('sudo', ['-n', 'usermod', '-L', '--', name]);
+          // Re-leer fila fresca desde SQLite dentro del mutex para no pisar renovaciones llegadas por SYNC_DELTA
+          const fresh = await reloadAccount(db, account);
+          if (!fresh) return;
+
+          const freshExpires = resolveExpiresAtMs(fresh);
+          if (!Number.isFinite(freshExpires)) throw Error('Fecha inválida en base de datos.');
+          const freshLimit = Number(fresh.data_limit_bytes) > 0 ? Number(fresh.data_limit_bytes) : 0;
+          const freshUsed = Number(fresh.bytes_used) > 0 ? Number(fresh.bytes_used) : 0;
+          const freshQuotaExceeded = freshLimit > 0 && freshUsed >= freshLimit;
+          const freshDateExpired = freshExpires <= now;
+
+          if (freshDateExpired) {
+            // Corte exacto al segundo + eliminación de Linux para no acumular cuentas muertas en /etc/passwd
+            await removeLinuxAccount(system, name);
+            if (fresh.status === 'active') {
+              await db.query('UPDATE users SET status = ? WHERE id = ?', ['expired', account.id]);
+              summary.expired++;
+            }
+          } else if (fresh.status !== 'active' || freshQuotaExceeded) {
+            // Cuenta revocada manualmente o con cuota agotada (ej. FREE en nodo ALL) pero fecha vigente: bloquear sin afectar otras cuentas
+            await lockLinuxAccount(system, name);
+            if (fresh.status === 'active' && freshQuotaExceeded) {
+              await db.query('UPDATE users SET status = ? WHERE id = ?', ['quota_exhausted', account.id]);
+              summary.quota_exhausted++;
+            }
+          } else if (leaseExpired) {
+            // Lease offline vencido en modo MANAGED: bloquear únicamente nuevos logins (usermod -L) sin matar sesiones SSH activas
+            await system('sudo', ['-n', 'usermod', '-L', '--', name]);
+          }
         });
       }
     } catch (_) {

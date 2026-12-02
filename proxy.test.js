@@ -318,3 +318,181 @@ test('proxy forwards /panel, PATCH /api/ and multiplexes /v2ray without breaking
   const v2Resp = await sendReq('GET /v2ray HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n', 'X-Backend: V2Ray');
   assert.ok(v2Resp.includes('X-Backend: V2Ray'));
 });
+
+test('VPS-01: MANAGED mode blocks Keep-Alive 2nd request to /api/users, bare /api/check, and path traversal /health/../login.html', async (t) => {
+  const http = require('node:http');
+  const receivedPaths = [];
+  const receivedConnectionHeaders = [];
+  const realHttpApi = http.createServer((req, res) => {
+    receivedPaths.push(req.url);
+    receivedConnectionHeaders.push(req.headers.connection || '');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, path: req.url }));
+  });
+  const apiPort = await new Promise((res) => realHttpApi.listen(0, '127.0.0.1', () => res(realHttpApi.address().port)));
+  const proxy = createProxyServer({
+    apiPort,
+    sshPort: 22,
+    managed: true,
+    proxyIpSecret: 'test-secret-for-vps01-keepalive-32chars'
+  });
+  const proxyPort = await new Promise((res) => proxy.listen(0, '127.0.0.1', () => res(proxy.address().port)));
+  t.after(() => { proxy.close(); realHttpApi.close(); });
+
+  const sendRaw = (raw) => new Promise((resolve, reject) => {
+    const c = net.createConnection({ port: proxyPort, host: '127.0.0.1' });
+    let out = '';
+    c.on('error', reject);
+    c.on('connect', () => c.write(raw));
+    c.on('data', (d) => { out += d.toString('latin1'); });
+    c.on('close', () => resolve(out));
+  });
+
+  // 1. Path traversal /health/../login.html, %2e, %2f, \, %00 rechazados antes del router
+  for (const badPath of ['/health/../login.html', '/health/%2e%2e/api/users', '/api%2fusers', '/health\\..\\api\\users', '/health%00/api/users']) {
+    const resp = await sendRaw(`GET ${badPath} HTTP/1.1\r\nHost: node\r\n\r\n`);
+    assert.ok(
+      resp.startsWith('HTTP/1.1 400') || resp.startsWith('HTTP/1.1 403'),
+      `Ruta maliciosa ${badPath} debe ser bloqueada, recibió: ${resp.slice(0, 60)}`
+    );
+  }
+
+  // 2. GET /api/check sin :id y rutas URL-encoded (%61%70%69/users, %70anel/) bloqueados con 403 en MANAGED
+  const bareApiCheck = await sendRaw('GET /api/check HTTP/1.1\r\nHost: node\r\n\r\n');
+  assert.ok(bareApiCheck.startsWith('HTTP/1.1 403 Forbidden'));
+  const bareCheck = await sendRaw('GET /check HTTP/1.1\r\nHost: node\r\n\r\n');
+  assert.ok(bareCheck.startsWith('HTTP/1.1 403 Forbidden'));
+
+  const encodedApi = await sendRaw('GET /%61%70%69/users HTTP/1.1\r\nHost: node\r\n\r\n');
+  assert.ok(encodedApi.startsWith('HTTP/1.1 403 Forbidden'), `Esperaba 403 para /%61%70%69/users, recibió: ${encodedApi.slice(0, 60)}`);
+  const encodedPanel = await sendRaw('GET /%70anel/ HTTP/1.1\r\nHost: node\r\n\r\n');
+  assert.ok(encodedPanel.startsWith('HTTP/1.1 403 Forbidden'), `Esperaba 403 para /%70anel/, recibió: ${encodedPanel.slice(0, 60)}`);
+
+  // 2b. rewriteBufferWithSignedClientIp descarta bodyPart pipelined en GET/HEAD/OPTIONS pero lo conserva en POST
+  const { rewriteBufferWithSignedClientIp } = require('./proxy');
+  for (const m of ['GET', 'HEAD', 'OPTIONS']) {
+    const raw = Buffer.from(`${m} /health HTTP/1.1\r\nHost: node\r\nConnection: keep-alive\r\n\r\nGET /api/users HTTP/1.1\r\nHost: node\r\n\r\n`, 'latin1');
+    const hdrEnd = raw.indexOf('\r\n\r\n');
+    const rewritten = rewriteBufferWithSignedClientIp(raw, hdrEnd, 4, '1.2.3.4', 'sec').toString('latin1');
+    assert.ok(rewritten.endsWith('\r\n\r\n'), `${m} no debe arrastrar bytes pipelined tras \\r\\n\\r\\n`);
+    assert.ok(!rewritten.includes('/api/users'), `${m} no debe contener el segundo request pipelined`);
+  }
+  const rawPost = Buffer.from('POST /checkUser HTTP/1.1\r\nHost: node\r\nContent-Length: 14\r\n\r\n{"user":"abc"}', 'latin1');
+  const postRewritten = rewriteBufferWithSignedClientIp(rawPost, rawPost.indexOf('\r\n\r\n'), 4, '1.2.3.4', 'sec').toString('latin1');
+  assert.ok(postRewritten.endsWith('{"user":"abc"}'), 'POST debe conservar su bodyPart');
+
+  // 3. Intento de bypass por HTTP/1.1 Keep-Alive: 1ª petición /health + 2ª petición GET /api/users en el mismo socket
+  const keepAliveResp = await sendRaw(
+    'GET /health HTTP/1.1\r\nHost: node\r\nConnection: keep-alive\r\nKeep-Alive: timeout=60\r\n\r\n' +
+    'GET /api/users HTTP/1.1\r\nHost: node\r\n\r\n'
+  );
+  assert.ok(keepAliveResp.startsWith('HTTP/1.1 200 OK'));
+  assert.ok(keepAliveResp.includes('"/health"'));
+  assert.ok(!keepAliveResp.includes('/api/users'));
+  assert.deepEqual(receivedPaths, ['/health']);
+  assert.equal(receivedConnectionHeaders[0].toLowerCase(), 'close');
+});
+
+test('VPS-02 & VPS-07: proxy authorizes multi-seat HWID when at least one row is active and blocks SQLite multilogin_locked_until_ms with empty RAM map', async (t) => {
+  const security = require('./backend-security');
+  const mockSsh = net.createServer((sock) => sock.write('SSH-MULTI-OK\r\n'));
+  const sshPort = await new Promise((res) => mockSsh.listen(0, '127.0.0.1', () => res(mockSsh.address().port)));
+  const futureMs = Date.now() + 30 * 86400000;
+
+  const mockDb = {
+    query: async (sql, params) => {
+      const hwid = params[0];
+      if (hwid === 'MULTI_HWID') {
+        return {
+          rowCount: 2,
+          rows: [
+            { username: 'v_revoked_seat', status: 'revoked', expiration_date: '2099-01-01T00:00:00Z', expires_at_ms: futureMs, bytes_used: 0, data_limit_bytes: 0, multilogin_locked_until_ms: 0 },
+            { username: 'v_active_seat', status: 'active', expiration_date: '2099-01-01T00:00:00Z', expires_at_ms: futureMs, bytes_used: 0, data_limit_bytes: 0, multilogin_locked_until_ms: 0 }
+          ]
+        };
+      }
+      if (hwid === 'DB_LOCKED_HWID') {
+        return {
+          rowCount: 1,
+          rows: [
+            { username: 'v_db_locked', status: 'active', expiration_date: '2099-01-01T00:00:00Z', expires_at_ms: futureMs, bytes_used: 0, data_limit_bytes: 0, multilogin_locked_until_ms: Date.now() + 120000 }
+          ]
+        };
+      }
+      return { rowCount: 0, rows: [] };
+    }
+  };
+
+  // Asegurar que el Map en RAM esté vacío para v_db_locked
+  security.clearMultiloginLock('v_db_locked');
+
+  const proxy = createProxyServer({ db: mockDb, sshPort, managed: true, proxyIpSecret: 'secret-multi-32chars-minimum-value' });
+  const proxyPort = await new Promise((res) => proxy.listen(0, '127.0.0.1', () => res(proxy.address().port)));
+  t.after(() => { proxy.close(); mockSsh.close(); });
+
+  // 1. Multi-asiento HWID con fila revocada + fila activa -> autorizado (HTTP 101)
+  const okClient = net.createConnection({ port: proxyPort, host: '127.0.0.1' });
+  let okBuf = '';
+  await new Promise((res) => okClient.on('connect', res));
+  okClient.on('data', (d) => { okBuf += d.toString(); });
+  okClient.write('GET / HTTP/1.1\r\nHost: bug.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-HWID: MULTI_HWID\r\n\r\n');
+  await new Promise((res) => {
+    const check = () => (okBuf.includes('101 Switching Protocols') ? res() : setTimeout(check, 10));
+    check();
+  });
+  assert.ok(okBuf.includes('HTTP/1.1 101 Switching Protocols'));
+  okClient.destroy();
+
+  // 2. Usuario bloqueado solo vía multilogin_locked_until_ms en SQLite (RAM Map vacío) -> 403 Forbidden
+  const lockedResp = await new Promise((resolve) => {
+    const c = net.createConnection({ port: proxyPort, host: '127.0.0.1' });
+    let out = '';
+    c.on('connect', () => c.write('GET / HTTP/1.1\r\nHost: bug.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-HWID: DB_LOCKED_HWID\r\n\r\n'));
+    c.on('data', (d) => { out += d.toString(); });
+    c.on('close', () => resolve(out));
+  });
+  assert.ok(lockedResp.startsWith('HTTP/1.1 403 Forbidden'));
+});
+
+test('VPS-19: proxy drops oversized header (>16KB) and does not open orphan SSH socket when client disconnects during DB query', async (t) => {
+  let sshConnections = 0;
+  const mockSsh = net.createServer((sock) => { sshConnections++; sock.destroy(); });
+  const sshPort = await new Promise((res) => mockSsh.listen(0, '127.0.0.1', () => res(mockSsh.address().port)));
+
+  let releaseDbQuery;
+  const mockDb = {
+    query: () => new Promise((resolve) => {
+      releaseDbQuery = () => resolve({
+        rowCount: 1,
+        rows: [{ username: 'u1', status: 'active', expiration_date: '2099-01-01T00:00:00Z', expires_at_ms: Date.now() + 86400000 }]
+      });
+    })
+  };
+
+  const proxy = createProxyServer({ db: mockDb, sshPort });
+  const proxyPort = await new Promise((res) => proxy.listen(0, '127.0.0.1', () => res(proxy.address().port)));
+  t.after(() => { proxy.close(); mockSsh.close(); });
+
+  // 1. Header > 16KB destruye el socket
+  const closedBig = await new Promise((resolve) => {
+    const c = net.createConnection({ port: proxyPort, host: '127.0.0.1' });
+    c.on('connect', () => c.write('GET / HTTP/1.1\r\nX-Pad: ' + 'A'.repeat(17000) + '\r\n\r\n'));
+    c.on('close', () => resolve(true));
+    c.on('error', () => resolve(true));
+  });
+  assert.equal(closedBig, true);
+
+  // 2. Desconexión del cliente durante DB query -> no abre conexión SSH huérfana
+  const c2 = net.createConnection({ port: proxyPort, host: '127.0.0.1' });
+  await new Promise((res) => c2.on('connect', res));
+  c2.write('GET / HTTP/1.1\r\nHost: bug.com\r\nX-HWID: SLOW_USER\r\n\r\n');
+  await new Promise((res) => {
+    const wait = () => (releaseDbQuery ? res() : setTimeout(wait, 10));
+    wait();
+  });
+  c2.destroy();
+  await new Promise((res) => setTimeout(res, 30));
+  releaseDbQuery();
+  await new Promise((res) => setTimeout(res, 40));
+  assert.equal(sshConnections, 0);
+});

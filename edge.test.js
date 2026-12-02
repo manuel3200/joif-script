@@ -33,4 +33,56 @@ test('Linux delete and revoke preserve DB on system failure',async()=>{
   f.state.failSystem=false;assert.equal((await f.call('POST /api/users/:username/revoke')).statusCode,200);
   assert.ok(f.writes.some(w=>w.sql.includes("status = 'revoked'")));
 });
+test('VPS-10: DELETE /api/users/:username ignores pkill exitCode 2 (missing Linux user), returns 200 OK and deletes from SQLite', async () => {
+  const routes = new Map(), writes = [];
+  const app = { use(){}, disable(){}, listen(){}, post(r,...h){for(const k of [r].flat())routes.set('POST '+k,h.at(-1));}, patch(r,...h){for(const k of [r].flat())routes.set('PATCH '+k,h.at(-1));}, get(r,...h){for(const k of [r].flat())routes.set('GET '+k,h.at(-1));}, delete(r,...h){for(const k of [r].flat())routes.set('DELETE '+k,h.at(-1));} };
+  const db = {
+    async query(sql, params) {
+      if (sql.startsWith('SELECT')) return { rows: [{ id: 9, username: 'ghost_user', hwid: null, alias: 'ghost_user' }], rowCount: 1 };
+      writes.push({ sql, params });
+      return { rowCount: 1 };
+    }
+  };
+  const dependencies = {
+    express: () => app,
+    cors: () => () => {},
+    'node:crypto': require('node:crypto'),
+    './db': db,
+    path: require('node:path'),
+    jsonwebtoken: {},
+    dotenv: { config() {} },
+    './joif': require('./joif'),
+    './account-reconciler': { startReconciler() {} },
+    './backend-security': {
+      ...security,
+      sessionSecret: () => 'test-only-secret-'.repeat(4),
+      async run(file, args) {
+        if (file === 'sudo' && args.includes('pkill')) {
+          const e = Error('pkill: invalid user name');
+          e.exitCode = 2;
+          throw e;
+        }
+        if (file === 'getent') {
+          const e = Error('not found');
+          e.exitCode = 2;
+          throw e;
+        }
+        return '';
+      }
+    }
+  };
+  dependencies.express.json = () => () => {};
+  dependencies.express.static = () => () => {};
+  vm.runInNewContext(fs.readFileSync(__dirname + '/server.js', 'utf8'), {
+    require: (name) => dependencies[name],
+    __dirname,
+    process: { platform: 'linux', env: {} },
+    console: { log() {}, error() {} },
+    setTimeout() {}
+  });
+  const res = { statusCode: 200, status(n) { this.statusCode = n; return this; }, set() { return this; }, json(b) { this.body = b; return this; } };
+  await routes.get('DELETE /api/users/:username')({ body: {}, headers: {}, params: { username: 'ghost_user' } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.ok(writes.some((w) => w.sql.includes('DELETE FROM users WHERE id = ?') && w.params[0] === 9));
+});
 

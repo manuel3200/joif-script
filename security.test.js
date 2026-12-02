@@ -102,3 +102,74 @@ test('setup, update.sh and network_tuning.sh unify OpenSSH keepalive (20s x 3) w
   assert.ok(keepaliveBlock.indexOf('sshd -t') < keepaliveBlock.indexOf('systemctl reload ssh'));
   assert.match(keepaliveBlock, /systemctl reload ssh .* \|\| systemctl reload sshd/);
 });
+
+test('VPS-18: traffic collector preserves lastByPid on transient readProcIo failure and serializes concurrent sampleDeltas/flushToDb', async () => {
+  let step = 0;
+  let listCalls = 0;
+  const collector = security.createTrafficCollector({
+    listSessions: async () => {
+      listCalls++;
+      await new Promise((r) => setTimeout(r, 15));
+      return [{ user: 'vip01', pid: 5001, etimes: 120 }];
+    },
+    readProcIo: () => {
+      if (step === 1) return 'rchar: 10000\nwchar: 10000\n'; // 10000 bytes
+      if (step === 2) return ''; // Fallo puntual leyendo /proc/5001/io
+      if (step === 3) throw new Error('EACCES'); // Excepción puntual
+      if (step === 4) return 'rchar: 13000\nwchar: 13000\n'; // +3000 bytes reales (NO +13000)
+      return '';
+    }
+  });
+
+  const writes = [];
+  const mockDb = { async query(sql, params) { writes.push({ sql, params }); } };
+
+  // 1. Llamadas concurrentes a flushToDb deben deduplicarse (1 solo listSessions y 1 solo UPDATE en DB)
+  step = 1;
+  await Promise.all([collector.flushToDb(mockDb), collector.flushToDb(mockDb)]);
+  assert.equal(listCalls, 1);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0].params, [10000, 'vip01']);
+
+  // 2. Fallo puntual devolviendo '' no debe resetear lastByPid a 0
+  step = 2;
+  await collector.flushToDb(mockDb);
+  assert.equal(writes.length, 1);
+
+  // 3. Fallo puntual lanzando excepción tampoco debe resetear lastByPid a 0
+  step = 3;
+  await collector.flushToDb(mockDb);
+  assert.equal(writes.length, 1);
+
+  // 4. Al recuperarse, solo contabiliza el delta incremental real (+3000), sin duplicar los 10000 previos
+  step = 4;
+  await collector.flushToDb(mockDb);
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[1].params, [3000, 'vip01']);
+  assert.equal(collector.peekTelemetryDeltas().vip01, 13000);
+});
+
+test('VPS-23: sessionSecret recovers cleanly if another process creates .session-secret first (EEXIST)', (t) => {
+  const dir = fixture(t);
+  const filePath = path.join(dir, '.session-secret');
+  const origExists = fs.existsSync;
+  const origWrite = fs.writeFileSync;
+  fs.writeFileSync(filePath, 'pre-existing-secret-from-sibling-process-1234567890', { mode: 0o600 });
+  try {
+    // Simular TOCTOU: existsSync dice false, pero writeFileSync('wx') falla con EEXIST
+    fs.existsSync = (p) => (p === filePath ? false : origExists(p));
+    fs.writeFileSync = (p, data, opts) => {
+      if (p === filePath && opts && opts.flag === 'wx') {
+        const e = new Error('EEXIST');
+        e.code = 'EEXIST';
+        throw e;
+      }
+      return origWrite(p, data, opts);
+    };
+    const secret = security.sessionSecret(dir, {});
+    assert.equal(secret, 'pre-existing-secret-from-sibling-process-1234567890');
+  } finally {
+    fs.existsSync = origExists;
+    fs.writeFileSync = origWrite;
+  }
+});

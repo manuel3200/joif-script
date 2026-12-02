@@ -950,3 +950,400 @@ test('SYNC_DELTA DELETE ignora pkill exitCode 2 (usuario inexistente en /etc/pas
   assert.equal(ack.applied, true);
   assert.equal(ack.error, undefined);
 });
+
+test('VPS-03: TELEMETRY_ACK con applied numérico (applied: 1, deduplicated: false) es aceptado inmediatamente', async (t) => {
+  const fixedNow = 1700000000000;
+  const configMap = new Map();
+  const sent = [];
+  const db = {
+    async getConfig(k, d) { return configMap.has(k) ? configMap.get(k) : d; },
+    async setConfig(k, v) { configMap.set(k, String(v)); },
+    async query() { return { rows: [{ username: 'v_tel_user', user_id: 'vip:tel1', status: 'active', expiration_date: '2099-01-01T00:00:00Z', expires_at_ms: fixedNow + 86400000 }], rowCount: 1 }; }
+  };
+  const collector = security.createTrafficCollector({
+    listSessions: async () => [{ user: 'v_tel_user', pid: 9001, etimes: 60 }],
+    readProcIo: () => 'rchar: 4096\nwchar: 4096\n'
+  });
+  class StubWs {
+    constructor() { this.readyState = 1; }
+    on() {}
+    send(raw) { sent.push(JSON.parse(raw)); }
+    close() { this.readyState = 3; }
+  }
+  const client = createAuspexClient({
+    db,
+    trafficCollector: collector,
+    env: { AUSPEX_SYNC_URL: 'ws://127.0.0.1:1', AUSPEX_NODE_TOKEN: 'tok-tel', AUSPEX_SERVER_ID: 'vip-br-02' },
+    WebSocketCtor: StubWs,
+    readLinuxUsers: () => ['v_tel_user'],
+    system: async () => '',
+    nowFn: () => fixedNow
+  });
+  t.after(() => client.stop());
+  await client.start();
+
+  await client.sendTelemetry();
+  const tel = sent.find((m) => m.type === 'TELEMETRY');
+  assert.ok(tel);
+  assert.ok(client.getState().inFlightTelemetry);
+
+  const ackRes = await client.handleMessage(JSON.stringify({
+    type: 'TELEMETRY_ACK',
+    leader_epoch: 1,
+    server_time_ms: fixedNow,
+    event_id: tel.event_id,
+    node_id: 'vip-br-02',
+    node_sequence: tel.node_sequence,
+    applied: 1,
+    deduplicated: false
+  }));
+  assert.equal(ackRes.ok, true);
+  assert.equal(ackRes.handled, 'TELEMETRY_ACK');
+  assert.equal(client.getState().inFlightTelemetry, null);
+  assert.deepEqual(collector.peekTelemetryDeltas(), {});
+});
+
+test('VPS-06 & VPS-07: dos SYNC_DELTA concurrentes para el mismo usuario contra SQLite real no producen SQLITE_CONSTRAINT y KICK_USER persiste multilogin_locked_until_ms', async (t) => {
+  const os = require('node:os');
+  const path = require('node:path');
+  const sqlite3 = require('sqlite3');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'joif-vps06-'));
+  const sqliteFile = path.join(dir, 'test.sqlite');
+  const rawDb = new sqlite3.Database(sqliteFile);
+  const runSql = (sql, params = []) => new Promise((resolve, reject) => {
+    if (sql.trim().toUpperCase().startsWith('SELECT')) {
+      rawDb.all(sql, params, (err, rows) => (err ? reject(err) : resolve({ rows, rowCount: rows.length })));
+    } else {
+      rawDb.run(sql, params, function (err) {
+        if (err) reject(err);
+        else resolve({ changes: this.changes, lastID: this.lastID, rowCount: this.changes });
+      });
+    }
+  });
+  await runSql(`
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT NOT NULL UNIQUE,
+      password TEXT NOT NULL,
+      hwid TEXT,
+      alias TEXT,
+      expiration_date TEXT NOT NULL,
+      expires_at_ms INTEGER DEFAULT 0,
+      max_connections INTEGER DEFAULT 1,
+      bytes_used INTEGER DEFAULT 0,
+      data_limit_bytes INTEGER DEFAULT 0,
+      user_id TEXT,
+      entity_version INTEGER DEFAULT 1,
+      tier TEXT DEFAULT 'VIP',
+      multilogin_locked_until_ms INTEGER DEFAULT 0,
+      status TEXT DEFAULT 'active'
+    )
+  `);
+  const configMap = new Map();
+  const realDb = {
+    query: runSql,
+    async getConfig(k, d) { return configMap.has(k) ? configMap.get(k) : d; },
+    async setConfig(k, v) { configMap.set(k, String(v)); }
+  };
+
+  t.after(async () => {
+    client.stop();
+    security.clearMultiloginLock('v_race0123456789abcdef01');
+    await new Promise((resolve) => rawDb.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const fixedNow = 1700000000000;
+  const futureMs = fixedNow + 86400000;
+  class StubWs {
+    constructor() { this.readyState = 1; }
+    on() {}
+    send() {}
+    close() { this.readyState = 3; }
+  }
+  const client = createAuspexClient({
+    db: realDb,
+    env: { AUSPEX_SYNC_URL: 'ws://127.0.0.1:1', AUSPEX_NODE_TOKEN: 'tok-race', AUSPEX_SERVER_ID: 'vip-cl-02' },
+    WebSocketCtor: StubWs,
+    readLinuxUsers: () => ['v_race0123456789abcdef01'],
+    system: async () => { await new Promise((r) => setTimeout(r, 10)); return ''; },
+    nowFn: () => fixedNow
+  });
+  await client.start();
+
+  // Disparar dos SYNC_DELTA concurrentes para el mismo usuario nuevo
+  const delta1 = JSON.stringify({
+    type: 'SYNC_DELTA',
+    action: 'UPSERT',
+    event_id: 'evt-race-1',
+    leader_epoch: 1,
+    server_time_ms: fixedNow,
+    sync_seq: 1,
+    user: {
+      user_id: 'vip:race1',
+      username: 'v_race0123456789abcdef01',
+      pass_sha512: SAMPLE_SHA512,
+      hwid: 'HWID-RACE',
+      tier: 'VIP',
+      entity_version: 1,
+      expires_at_ms: futureMs,
+      max_connections: 1,
+      status: 'active'
+    }
+  });
+  const delta2 = JSON.stringify({
+    type: 'SYNC_DELTA',
+    action: 'UPSERT',
+    event_id: 'evt-race-2',
+    leader_epoch: 1,
+    server_time_ms: fixedNow,
+    sync_seq: 2,
+    user: {
+      user_id: 'vip:race1',
+      username: 'v_race0123456789abcdef01',
+      pass_sha512: SAMPLE_SHA512,
+      hwid: 'HWID-RACE',
+      tier: 'VIP',
+      entity_version: 2,
+      expires_at_ms: futureMs + 3600000,
+      max_connections: 2,
+      status: 'active'
+    }
+  });
+
+  const [r1, r2] = await Promise.all([client.handleMessage(delta1), client.handleMessage(delta2)]);
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.equal(client.getState().lastSyncSeq, 2);
+
+  const checkRow = await realDb.query('SELECT * FROM users WHERE username = ?', ['v_race0123456789abcdef01']);
+  assert.equal(checkRow.rowCount, 1);
+  assert.equal(checkRow.rows[0].entity_version, 2);
+  assert.equal(checkRow.rows[0].max_connections, 2);
+
+  // VPS-07: KICK_USER MULTILOGIN_PINGPONG_LOCK persiste multilogin_locked_until_ms en SQLite
+  await client.handleMessage(JSON.stringify({
+    type: 'KICK_USER',
+    leader_epoch: 1,
+    server_time_ms: fixedNow,
+    username: 'v_race0123456789abcdef01',
+    reason: 'MULTILOGIN_PINGPONG_LOCK',
+    lock_duration_ms: 180000
+  }));
+  const lockedRow = await realDb.query('SELECT multilogin_locked_until_ms FROM users WHERE username = ?', ['v_race0123456789abcdef01']);
+  assert.equal(lockedRow.rows[0].multilogin_locked_until_ms, fixedNow + 180000);
+
+  // Nuevo SYNC_DELTA con entity_version mayor (rebind) limpia multilogin_locked_until_ms = 0
+  await client.handleMessage(JSON.stringify({
+    type: 'SYNC_DELTA',
+    action: 'UPSERT',
+    event_id: 'evt-race-3',
+    leader_epoch: 1,
+    server_time_ms: fixedNow,
+    sync_seq: 3,
+    user: {
+      user_id: 'vip:race1',
+      username: 'v_race0123456789abcdef01',
+      pass_sha512: SAMPLE_SHA512,
+      hwid: 'HWID-RACE-NEW',
+      tier: 'VIP',
+      entity_version: 3,
+      expires_at_ms: futureMs + 3600000,
+      max_connections: 2,
+      status: 'active'
+    }
+  }));
+  const unlockedRow = await realDb.query('SELECT multilogin_locked_until_ms FROM users WHERE username = ?', ['v_race0123456789abcdef01']);
+  assert.equal(unlockedRow.rows[0].multilogin_locked_until_ms, 0);
+});
+
+test('VPS-08: quota_exhausted no dispara unknown_linux_users ni bucle usermod -U en SYNC_SNAPSHOT con misma cuota', async (t) => {
+  const fixedNow = 1700000000000;
+  const futureMs = fixedNow + 86400000;
+  const dbUsers = new Map([[
+    'h_freequota01234567890123',
+    {
+      id: 1,
+      username: 'h_freequota01234567890123',
+      password: SAMPLE_SHA512,
+      hwid: 'dev-free-q',
+      expiration_date: new Date(futureMs).toISOString(),
+      expires_at_ms: futureMs,
+      max_connections: 1,
+      bytes_used: 2048,
+      data_limit_bytes: 1024,
+      user_id: 'free:q1',
+      entity_version: 1,
+      tier: 'FREE',
+      status: 'quota_exhausted'
+    }
+  ]]);
+  const configMap = new Map();
+  const sysCalls = [];
+  const db = {
+    async getConfig(k, d) { return configMap.has(k) ? configMap.get(k) : d; },
+    async setConfig(k, v) { configMap.set(k, String(v)); },
+    async query(sql, params = []) {
+      const s = sql.trim();
+      if (s.startsWith('SELECT id, username, COALESCE(bytes_used') || s.startsWith('SELECT username, expiration_date')) {
+        return { rows: [...dbUsers.values()], rowCount: dbUsers.size };
+      }
+      if (s.startsWith('UPDATE users SET password')) {
+        const u = dbUsers.get('h_freequota01234567890123');
+        u.data_limit_bytes = params[5];
+        u.status = params[9];
+        return { rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+  };
+  const client = createAuspexClient({
+    db,
+    env: { AUSPEX_SYNC_URL: 'ws://127.0.0.1:1', AUSPEX_NODE_TOKEN: 'tok-q', AUSPEX_SERVER_ID: 'all-br-01' },
+    readLinuxUsers: () => ['h_freequota01234567890123'],
+    system: async (cmd, args) => { sysCalls.push([cmd, ...args].join(' ')); return ''; },
+    nowFn: () => fixedNow
+  });
+  t.after(() => client.stop());
+
+  // 1. Integridad local no reporta quota_exhausted como unknown_linux_users y stateHash coincide 100% con computeStateHashV2 de Auspex (ACTIVE)
+  const integrity = await client.computeIntegritySnapshot();
+  assert.deepEqual(integrity.unknownLinuxUsers, []);
+  assert.equal(integrity.activeCount, 1);
+  const expectedAuspexHash = security.computeStateHashV2(
+    'tok-q',
+    [{
+      username: 'h_freequota01234567890123',
+      expires_at_ms: futureMs,
+      max_connections: 1,
+      quota_bytes: 1024,
+      entity_version: 1,
+      status: 'ACTIVE'
+    }],
+    { syncSeq: 0, leaderEpoch: 0 }
+  );
+  assert.equal(integrity.stateHash, expectedAuspexHash);
+
+  // 2. SYNC_SNAPSHOT con misma cuota (1024) NO desbloquea con usermod -U y preserva status quota_exhausted
+  await client.handleMessage(JSON.stringify({
+    type: 'SYNC_SNAPSHOT',
+    leader_epoch: 1,
+    server_time_ms: fixedNow,
+    sync_seq: 1,
+    users: [{
+      user_id: 'free:q1',
+      username: 'h_freequota01234567890123',
+      pass_sha512: SAMPLE_SHA512,
+      tier: 'FREE',
+      entity_version: 1,
+      expires_at_ms: futureMs,
+      max_connections: 1,
+      quota_bytes: 1024,
+      status: 'active'
+    }]
+  }));
+  assert.ok(!sysCalls.some((c) => c.includes('usermod -U')), 'No debe ejecutar usermod -U cuando la cuota sigue agotada');
+  assert.equal(dbUsers.get('h_freequota01234567890123').status, 'quota_exhausted');
+
+  // 3. SYNC_SNAPSHOT con cuota aumentada (4096 > 2048) sí desbloquea y restaura status active
+  await client.handleMessage(JSON.stringify({
+    type: 'SYNC_SNAPSHOT',
+    leader_epoch: 1,
+    server_time_ms: fixedNow,
+    sync_seq: 2,
+    users: [{
+      user_id: 'free:q1',
+      username: 'h_freequota01234567890123',
+      pass_sha512: SAMPLE_SHA512,
+      tier: 'FREE',
+      entity_version: 2,
+      expires_at_ms: futureMs,
+      max_connections: 1,
+      quota_bytes: 4096,
+      status: 'active'
+    }]
+  }));
+  assert.ok(sysCalls.some((c) => c.includes('usermod -U')));
+  assert.equal(dbUsers.get('h_freequota01234567890123').status, 'active');
+});
+
+test('VPS-12: timeout de pong dispara ws.terminate() y pong no limpia auspex_lease_expired si lease ya expiró', async (t) => {
+  const { EventEmitter } = require('node:events');
+  const fixedNow = 1700000000000;
+  const configMap = new Map([
+    ['auspex_last_valid_sync_ms', String(fixedNow - 120000)],
+    ['auspex_auth_lease_expires_at', String(fixedNow - 60000)],
+    ['auspex_lease_expired', '1']
+  ]);
+  const db = {
+    async getConfig(k, d) { return configMap.has(k) ? configMap.get(k) : d; },
+    async setConfig(k, v) { configMap.set(k, String(v)); },
+    async query() { return { rows: [], rowCount: 0 }; }
+  };
+
+  const createdSockets = [];
+  class ZombieWs extends EventEmitter {
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = 1;
+      this.pingCount = 0;
+      this.terminated = false;
+      createdSockets.push(this);
+      setImmediate(() => this.emit('open'));
+    }
+    ping() { this.pingCount++; }
+    send() {}
+    terminate() {
+      this.terminated = true;
+      this.readyState = 3;
+      this.emit('close', 1006);
+    }
+    close() { this.readyState = 3; }
+  }
+
+  const client = createAuspexClient({
+    db,
+    env: {
+      AUSPEX_SYNC_URL: 'wss://primary.joif.invalid/ws/node',
+      AUSPEX_STANDBY_URL: 'wss://standby.joif.invalid/ws/node',
+      AUSPEX_NODE_TOKEN: 'tok-pong',
+      AUSPEX_SERVER_ID: 'vip-br-pong',
+      AUSPEX_MAX_OFFLINE_SEC: '60'
+    },
+    WebSocketCtor: ZombieWs,
+    readLinuxUsers: () => [],
+    system: async () => '',
+    nowFn: () => fixedNow,
+    pingIntervalMs: 30,
+    heartbeatIntervalMs: 60000,
+    presenceCheckMs: 60000,
+    telemetryIntervalMs: 60000,
+    leaseCheckMs: 60000
+  });
+  t.after(() => client.stop());
+
+  await client.start();
+  await new Promise((r) => setTimeout(r, 15));
+  const sock = createdSockets[0];
+  assert.ok(sock);
+
+  // 1. Un pong mientras leaseExpired === true NO debe limpiar auspex_lease_expired en SQLite
+  sock.emit('pong');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(client.isLeaseExpired(), true);
+  assert.equal(configMap.get('auspex_lease_expired'), '1');
+
+  // 2. Sin responder pong al siguiente ciclo de pingTimer, el socket zombi es terminado con ws.terminate()
+  await new Promise((resolve, reject) => {
+    const deadline = Date.now() + 500;
+    const wait = () => {
+      if (sock.terminated) return resolve();
+      if (Date.now() > deadline) return reject(new Error('ws.terminate() no se disparó ante timeout de pong'));
+      setTimeout(wait, 10);
+    };
+    wait();
+  });
+  assert.equal(sock.terminated, true);
+  assert.ok(sock.pingCount >= 1);
+});

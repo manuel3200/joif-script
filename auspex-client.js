@@ -63,6 +63,9 @@ function createAuspexClient({
   let telemetryTimer = null;
   let leaseTimer = null;
   let reconnectTimer = null;
+  let messageQueue = Promise.resolve();
+  let awaitingPong = false;
+  let timedOutPong = false;
 
   async function loadPersistedMeta() {
     if (!db || typeof db.getConfig !== 'function') return;
@@ -229,17 +232,19 @@ function createAuspexClient({
     const { rows } = await db.query(
       'SELECT username, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, max_connections, COALESCE(data_limit_bytes, 0) AS data_limit_bytes, COALESCE(entity_version, 1) AS entity_version, status FROM users'
     );
-    const activeRows = rows.filter((r) => {
+    // Considerar conocidas en SQLite tanto cuentas 'active' como 'quota_exhausted' vigentes
+    // para que nodeHash coincida con computeStateHashV2() de Auspex y evitar falsos positivos forenses
+    const knownRows = rows.filter((r) => {
       const exp = Number(r.expires_at_ms) > 0 ? Number(r.expires_at_ms) : Date.parse(r.expiration_date);
-      return r.status === 'active' && Number.isFinite(exp) && exp > now;
+      return (r.status === 'active' || r.status === 'quota_exhausted') && Number.isFinite(exp) && exp > now;
     });
 
-    const activeByLower = new Map(activeRows.map((r) => [String(r.username).toLowerCase(), r]));
-    const linuxUsers = (process.platform === 'linux' || readLinuxUsers) ? listLinuxVpnUsers() : activeRows.map((r) => r.username);
+    const knownByLower = new Map(knownRows.map((r) => [String(r.username).toLowerCase(), r]));
+    const linuxUsers = (process.platform === 'linux' || readLinuxUsers) ? listLinuxVpnUsers() : knownRows.map((r) => r.username);
     const linuxSet = new Set(linuxUsers.map((u) => u.toLowerCase()));
 
-    const unknownLinuxUsers = linuxUsers.filter((u) => !activeByLower.has(u.toLowerCase()));
-    const materializedActive = activeRows.filter((r) => linuxSet.has(String(r.username).toLowerCase()));
+    const unknownLinuxUsers = linuxUsers.filter((u) => !knownByLower.has(u.toLowerCase()));
+    const materializedActive = knownRows.filter((r) => linuxSet.has(String(r.username).toLowerCase()));
 
     const stateHashV1 = security.computeStateHash(nodeToken, materializedActive);
     const stateHash = typeof security.computeStateHashV2 === 'function'
@@ -381,7 +386,11 @@ function createAuspexClient({
     const matchesSeq = msg.node_sequence === undefined || msg.node_sequence === null || Number(msg.node_sequence) === Number(inFlightTelemetry.node_sequence);
     if (!matchesEvent && !matchesSeq) return { ok: false, reason: 'TELEMETRY_ACK_MISMATCH' };
 
-    if (msg.applied === true || msg.deduplicated === true || msg.applied === undefined) {
+    const appliedOk = msg.applied === true ||
+      (typeof msg.applied === 'number' && Number.isFinite(msg.applied) && msg.applied >= 0) ||
+      msg.deduplicated === true ||
+      msg.applied === undefined;
+    if (appliedOk) {
       if (trafficCollector && typeof trafficCollector.ackTelemetryDeltas === 'function') {
         trafficCollector.ackTelemetryDeltas(inFlightTelemetry.rawDeltas);
       }
@@ -469,6 +478,29 @@ function createAuspexClient({
     const activeLowerSet = new Set(validActive.map((u) => u.username.toLowerCase()));
 
     await withMutex(async () => {
+      // Leer estado actual de SQLite primero para preservar quota_exhausted sin desbloquear en bucle
+      const existingDb = await db.query(
+        'SELECT id, username, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes, status FROM users'
+      );
+      const existingByLower = new Map(existingDb.rows.map((r) => [String(r.username).toLowerCase(), r]));
+      const keepQuotaExhaustedSet = new Set();
+      for (const u of validActive) {
+        const lower = u.username.toLowerCase();
+        const prev = existingByLower.get(lower);
+        if (!prev) continue;
+        const prevStatus = String(prev.status || '').toLowerCase();
+        const prevUsed = Number(prev.bytes_used) || 0;
+        const prevLimit = Number(prev.data_limit_bytes) || 0;
+        if (
+          prevStatus === 'quota_exhausted' &&
+          u.quotaBytes > 0 &&
+          prevUsed >= u.quotaBytes &&
+          (prevLimit === 0 || u.quotaBytes <= prevLimit)
+        ) {
+          keepQuotaExhaustedSet.add(lower);
+        }
+      }
+
       if (process.platform === 'linux' || system) {
         const existingLinux = listLinuxVpnUsers();
         const existingSet = new Set(existingLinux.map((u) => u.toLowerCase()));
@@ -502,18 +534,17 @@ function createAuspexClient({
           await runSys('sudo', ['-n', 'chpasswd'], plainLines.join('\n') + '\n');
         }
 
-        // 3. Fijar chage -E de respaldo (+2d para cortas) y desbloquear (incluye recuperación de offline lease)
+        // 3. Fijar chage -E de respaldo (+2d para cortas) y desbloquear (excepto cuentas localmente en quota_exhausted)
         for (const u of validActive) {
           const chageDate = security.computeChageDate(u.expMs, now);
           await runSys('sudo', ['-n', 'chage', '-E', chageDate, '--', u.username]);
-          try { await runSys('sudo', ['-n', 'usermod', '-U', '--', u.username]); } catch (_) {}
+          if (!keepQuotaExhaustedSet.has(u.username.toLowerCase())) {
+            try { await runSys('sudo', ['-n', 'usermod', '-U', '--', u.username]); } catch (_) {}
+          }
         }
       }
 
-      // 4. Sincronizar SQLite conservando bytes_used de cuentas vigentes y guardando user_id / entity_version / tier
-      const existingDb = await db.query('SELECT id, username, COALESCE(bytes_used, 0) AS bytes_used FROM users');
-      const existingByLower = new Map(existingDb.rows.map((r) => [String(r.username).toLowerCase(), r]));
-
+      // 4. Sincronizar SQLite conservando bytes_used y quota_exhausted de cuentas vigentes
       for (const row of existingDb.rows) {
         if (!activeLowerSet.has(String(row.username).toLowerCase())) {
           await db.query('DELETE FROM users WHERE id = ?', [row.id]);
@@ -522,16 +553,18 @@ function createAuspexClient({
 
       for (const u of validActive) {
         const expIso = new Date(u.expMs).toISOString();
-        const prev = existingByLower.get(u.username.toLowerCase());
+        const lower = u.username.toLowerCase();
+        const prev = existingByLower.get(lower);
+        const nextStatus = keepQuotaExhaustedSet.has(lower) ? 'quota_exhausted' : 'active';
         if (prev) {
           await db.query(
             'UPDATE users SET password = ?, hwid = ?, expiration_date = ?, expires_at_ms = ?, max_connections = ?, data_limit_bytes = ?, user_id = ?, entity_version = ?, tier = ?, status = ? WHERE id = ?',
-            [u.passHash, u.hwid, expIso, u.expMs, u.maxConn, u.quotaBytes, u.userId, u.entityVersion, u.tier, 'active', prev.id]
+            [u.passHash, u.hwid, expIso, u.expMs, u.maxConn, u.quotaBytes, u.userId, u.entityVersion, u.tier, nextStatus, prev.id]
           );
         } else {
           await db.query(
             'INSERT INTO users (username, password, hwid, alias, expiration_date, expires_at_ms, max_connections, data_limit_bytes, user_id, entity_version, tier, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            [u.username, u.passHash, u.hwid, u.username, expIso, u.expMs, u.maxConn, u.quotaBytes, u.userId, u.entityVersion, u.tier, 'active']
+            [u.username, u.passHash, u.hwid, u.username, expIso, u.expMs, u.maxConn, u.quotaBytes, u.userId, u.entityVersion, u.tier, nextStatus]
           );
         }
         recordTombstone(u.userId, u.username, u.entityVersion);
@@ -555,37 +588,38 @@ function createAuspexClient({
     const incomingVer = Math.max(1, Number(rawUser.entity_version) || 1);
     const incomingUserId = rawUser.user_id ? String(rawUser.user_id).trim() : null;
 
-    // Paso 1: Validar sync_seq >= lastSyncSeq (anti-reorden / anti-resurrección)
-    if (typeof msg.sync_seq === 'number' && msg.sync_seq < lastSyncSeq) {
-      if (msg.event_id) {
-        emitSyncAck(msg, { userId: incomingUserId, entityVersion: incomingVer, applied: false, error: 'STALE_SYNC_SEQ' });
-      }
-      return { ok: false, reason: 'STALE_SYNC_SEQ' };
-    }
-
-    const found = await db.query(
-      'SELECT id, user_id, COALESCE(entity_version, 1) AS entity_version FROM users WHERE username = ? COLLATE NOCASE LIMIT 1',
-      [uname]
-    );
-    const localDbVer = found.rowCount > 0 ? (Number(found.rows[0].entity_version) || 1) : 0;
-    const localUserId = found.rowCount > 0 ? found.rows[0].user_id : incomingUserId;
-    const localVer = getPersistedVersion(localUserId || incomingUserId, uname, localDbVer);
-
-    const shouldRemove = action === 'DELETE' ||
-      String(rawUser.status || '').toUpperCase() === 'DELETED' ||
-      String(rawUser.status || '').toLowerCase() !== 'active' ||
-      (Number(rawUser.expires_at_ms ?? rawUser.expires_at) || 0) <= now;
-
-    // Paso 2: Validar entity_version >= versión local en nodo para UPSERT (anti-resurrección de baneados/transferidos)
-    if (!shouldRemove && incomingVer < localVer) {
-      if (msg.event_id) {
-        emitSyncAck(msg, { userId: incomingUserId, entityVersion: incomingVer, applied: false, error: 'STALE_ENTITY_VERSION' });
-      }
-      return { ok: false, reason: 'STALE_ENTITY_VERSION' };
-    }
+    let earlyReject = null;
+    let ackUserId = incomingUserId;
 
     try {
       await withMutex(async () => {
+        // Paso 1: Validar sync_seq >= lastSyncSeq dentro del flujo serializado (anti-reorden / anti-resurrección)
+        if (typeof msg.sync_seq === 'number' && msg.sync_seq < lastSyncSeq) {
+          earlyReject = { ok: false, reason: 'STALE_SYNC_SEQ' };
+          return;
+        }
+
+        const found = await db.query(
+          'SELECT id, user_id, COALESCE(entity_version, 1) AS entity_version, username FROM users WHERE username = ? COLLATE NOCASE LIMIT 1',
+          [uname]
+        );
+        const localRow = found.rowCount > 0 ? found.rows[0] : null;
+        const localDbVer = localRow ? (Number(localRow.entity_version) || 1) : 0;
+        const localUserId = localRow ? localRow.user_id : incomingUserId;
+        ackUserId = incomingUserId || localUserId;
+        const localVer = getPersistedVersion(localUserId || incomingUserId, uname, localDbVer);
+
+        const shouldRemove = action === 'DELETE' ||
+          String(rawUser.status || '').toUpperCase() === 'DELETED' ||
+          String(rawUser.status || '').toLowerCase() !== 'active' ||
+          (Number(rawUser.expires_at_ms ?? rawUser.expires_at) || 0) <= now;
+
+        // Paso 2: Validar entity_version >= versión local en nodo para UPSERT (anti-resurrección de baneados/transferidos)
+        if (!shouldRemove && incomingVer < localVer) {
+          earlyReject = { ok: false, reason: 'STALE_ENTITY_VERSION' };
+          return;
+        }
+
         if (shouldRemove) {
           // Paso 4a: Retirar cuenta Linux
           if (process.platform === 'linux' || system) {
@@ -605,39 +639,68 @@ function createAuspexClient({
             await runSys('sudo', ['-n', 'chage', '-E', security.computeChageDate(u.expMs, now), '--', u.username]);
             try { await runSys('sudo', ['-n', 'usermod', '-U', '--', u.username]); } catch (_) {}
           }
-          // Paso 3b: Actualizar transaccionalmente SQLite con user_id, entity_version y tier
+          // Paso 3b: Upsert atómico en SQLite evitando SQLITE_CONSTRAINT: UNIQUE y usuarios fantasma
           const expIso = new Date(u.expMs).toISOString();
-          if (found.rowCount > 0) {
+          const shouldClearLock = !localRow || u.entityVersion > localDbVer ||
+            (rawUser.binding_version !== undefined && Number(rawUser.binding_version) > localDbVer);
+          if (localRow && localRow.username && localRow.username !== u.username) {
             await db.query(
-              'UPDATE users SET password = ?, hwid = ?, expiration_date = ?, expires_at_ms = ?, max_connections = ?, data_limit_bytes = ?, user_id = ?, entity_version = ?, tier = ?, status = ? WHERE id = ?',
-              [u.passHash, u.hwid, expIso, u.expMs, u.maxConn, u.quotaBytes, u.userId, u.entityVersion, u.tier, 'active', found.rows[0].id]
+              `UPDATE users SET password = ?, hwid = ?, expiration_date = ?, expires_at_ms = ?, max_connections = ?, data_limit_bytes = ?, user_id = ?, entity_version = ?, tier = ?, status = ?${shouldClearLock ? ', multilogin_locked_until_ms = 0' : ''} WHERE id = ?`,
+              [u.passHash, u.hwid, expIso, u.expMs, u.maxConn, u.quotaBytes, u.userId, u.entityVersion, u.tier, 'active', localRow.id]
             );
           } else {
             await db.query(
-              'INSERT INTO users (username, password, hwid, alias, expiration_date, expires_at_ms, max_connections, data_limit_bytes, user_id, entity_version, tier, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+              `INSERT INTO users (username, password, hwid, alias, expiration_date, expires_at_ms, max_connections, data_limit_bytes, user_id, entity_version, tier, status, multilogin_locked_until_ms)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+               ON CONFLICT(username) DO UPDATE SET
+                 password = excluded.password,
+                 hwid = excluded.hwid,
+                 expiration_date = excluded.expiration_date,
+                 expires_at_ms = excluded.expires_at_ms,
+                 max_connections = excluded.max_connections,
+                 data_limit_bytes = excluded.data_limit_bytes,
+                 user_id = excluded.user_id,
+                 entity_version = excluded.entity_version,
+                 tier = excluded.tier,
+                 status = excluded.status,
+                 multilogin_locked_until_ms = CASE
+                   WHEN excluded.entity_version > COALESCE(users.entity_version, 0) THEN 0
+                   ELSE COALESCE(users.multilogin_locked_until_ms, 0)
+                 END`,
               [u.username, u.passHash, u.hwid, u.username, expIso, u.expMs, u.maxConn, u.quotaBytes, u.userId, u.entityVersion, u.tier, 'active']
             );
           }
           recordTombstone(u.userId, u.username, u.entityVersion);
-          if (typeof security.clearMultiloginLock === 'function') security.clearMultiloginLock(u.username);
+          if (shouldClearLock && typeof security.clearMultiloginLock === 'function') {
+            security.clearMultiloginLock(u.username);
+          }
+        }
+
+        // Mantener lastSyncSeq dentro del flujo serializado
+        if (typeof msg.sync_seq === 'number' && msg.sync_seq >= lastSyncSeq) {
+          lastSyncSeq = msg.sync_seq;
         }
       });
     } catch (err) {
       if (msg.event_id) {
-        emitSyncAck(msg, { userId: incomingUserId, entityVersion: incomingVer, applied: false, error: err.message || 'APPLY_FAILED' });
+        emitSyncAck(msg, { userId: ackUserId, entityVersion: incomingVer, applied: false, error: err.message || 'APPLY_FAILED' });
       }
       throw err;
     }
 
-    // Paso 5: Persistir resultado (sync_seq, tombstones, lease) en disco ANTES de confirmar SYNC_ACK
-    if (typeof msg.sync_seq === 'number' && msg.sync_seq >= lastSyncSeq) {
-      lastSyncSeq = msg.sync_seq;
+    if (earlyReject) {
+      if (msg.event_id) {
+        emitSyncAck(msg, { userId: ackUserId, entityVersion: incomingVer, applied: false, error: earlyReject.reason });
+      }
+      return earlyReject;
     }
+
+    // Paso 5: Persistir resultado (sync_seq, tombstones, lease) en disco ANTES de confirmar SYNC_ACK
     await persistTombstones();
     await refreshLease(now);
 
     emitSyncAck(msg, {
-      userId: incomingUserId || localUserId,
+      userId: ackUserId,
       entityVersion: incomingVer,
       applied: true
     });
@@ -657,8 +720,20 @@ function createAuspexClient({
       await persistTombstones();
     }
 
-    if (reason.startsWith('MULTILOGIN') && typeof security.setMultiloginLock === 'function') {
-      security.setMultiloginLock(uname, 5 * 60 * 1000, nowFn());
+    if (reason.startsWith('MULTILOGIN')) {
+      const durationMs = Number(msg.lock_duration_ms) > 0 ? Number(msg.lock_duration_ms) : 5 * 60 * 1000;
+      const nowMs = nowFn();
+      if (typeof security.setMultiloginLock === 'function') {
+        security.setMultiloginLock(uname, durationMs, nowMs);
+      }
+      if (db && typeof db.query === 'function') {
+        try {
+          await db.query(
+            'UPDATE users SET multilogin_locked_until_ms = ? WHERE username = ? COLLATE NOCASE',
+            [nowMs + durationMs, uname]
+          );
+        } catch (_) {}
+      }
     }
 
     if (process.platform === 'linux' || system) {
@@ -681,7 +756,7 @@ function createAuspexClient({
     }
   }
 
-  async function handleMessage(raw) {
+  async function processMessage(raw) {
     let msg;
     try {
       msg = JSON.parse(String(raw));
@@ -712,6 +787,13 @@ function createAuspexClient({
     }
   }
 
+  function handleMessage(raw) {
+    const exec = () => processMessage(raw);
+    const next = messageQueue.then(exec, exec);
+    messageQueue = next.then(() => {}, () => {});
+    return next;
+  }
+
   function clearTimers() {
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
     if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
@@ -735,27 +817,48 @@ function createAuspexClient({
   function connect() {
     if (stopped || urls.length === 0) return;
     const targetUrl = urls[urlIndex];
+    let socket;
     try {
-      ws = new WebSocketCtor(targetUrl, {
+      socket = new WebSocketCtor(targetUrl, {
         headers: {
           'x-auspex-server-id': serverId,
           'x-auspex-node-token': nodeToken
         },
         handshakeTimeout: 10000
       });
+      ws = socket;
     } catch (err) {
       console.error('[AUSPEX] Error iniciando WebSocket:', err.message);
       scheduleReconnect(true);
       return;
     }
 
-    ws.on('open', () => {
+    let connMessageQueue = Promise.resolve();
+
+    socket.on('open', () => {
+      if (ws !== socket) return;
       console.log(`[AUSPEX] Conectado a ${targetUrl} como ${serverId}`);
       clearTimers();
+      awaitingPong = false;
+      timedOutPong = false;
 
       pingTimer = setInterval(() => {
-        if (ws && ws.readyState === 1 && typeof ws.ping === 'function') {
-          try { ws.ping(); } catch (_) {}
+        if (ws !== socket || socket.readyState !== 1) return;
+        if (awaitingPong) {
+          console.warn(`[AUSPEX] Timeout de pong en ${targetUrl}; terminando conexión zombi para failover.`);
+          awaitingPong = false;
+          timedOutPong = true;
+          clearTimers();
+          if (typeof socket.terminate === 'function') {
+            try { socket.terminate(); } catch (_) {}
+          } else {
+            try { socket.close(); } catch (_) {}
+          }
+          return;
+        }
+        if (typeof socket.ping === 'function') {
+          awaitingPong = true;
+          try { socket.ping(); } catch (_) { awaitingPong = false; }
         }
       }, pingIntervalMs);
       if (typeof pingTimer.unref === 'function') pingTimer.unref();
@@ -782,24 +885,36 @@ function createAuspexClient({
       if (typeof telemetryTimer.unref === 'function') telemetryTimer.unref();
     });
 
-    ws.on('pong', () => {
-      refreshLease().catch(() => {});
+    socket.on('pong', () => {
+      if (ws !== socket) return;
+      awaitingPong = false;
+      // Si el lease offline ya estaba vencido, no limpiar auspex_lease_expired hasta recibir SYNC_SNAPSHOT/SYNC_DELTA
+      if (!leaseExpired) {
+        refreshLease().catch(() => {});
+      }
     });
 
-    ws.on('message', (data) => {
-      handleMessage(data).catch((err) => {
-        console.error('[AUSPEX] Error procesando comando:', err.message);
-      });
+    socket.on('message', (data) => {
+      if (ws !== socket) return;
+      awaitingPong = false;
+      connMessageQueue = connMessageQueue
+        .then(() => handleMessage(data))
+        .catch((err) => {
+          console.error('[AUSPEX] Error procesando comando:', err.message);
+        });
     });
 
-    ws.on('close', (code) => {
+    socket.on('close', (code) => {
+      if (ws !== socket) return;
       clearTimers();
+      awaitingPong = false;
       ws = null;
-      const shouldFailover = code === 4003 || code === 1006 || code === 1011;
+      const shouldFailover = code === 4003 || code === 1006 || code === 1011 || timedOutPong;
+      timedOutPong = false;
       scheduleReconnect(shouldFailover);
     });
 
-    ws.on('error', (err) => {
+    socket.on('error', (err) => {
       console.error('[AUSPEX] Error WSS:', err.message);
     });
   }

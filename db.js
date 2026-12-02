@@ -3,7 +3,6 @@ const path = require('path');
 const fs = require('fs');
 
 const dbPath = path.resolve(__dirname, 'database.sqlite');
-const isFirstRun = !fs.existsSync(dbPath);
 
 const db = new sqlite3.Database(dbPath, (err) => {
   if (err) {
@@ -11,17 +10,12 @@ const db = new sqlite3.Database(dbPath, (err) => {
   } else {
     console.log('[DB] Conectado a SQLite exitosamente.');
     try { fs.chmodSync(dbPath, 0o600); } catch (_) {}
-    db.run('PRAGMA journal_mode = WAL;');
-    db.run('PRAGMA synchronous = NORMAL;');
-    db.run('ALTER TABLE users ADD COLUMN alias TEXT;', () => {});
-    db.run('ALTER TABLE users ADD COLUMN bytes_used INTEGER DEFAULT 0;', () => {});
-    db.run('ALTER TABLE users ADD COLUMN data_limit_bytes INTEGER DEFAULT 0;', () => {});
-    db.run('ALTER TABLE users ADD COLUMN expires_at_ms INTEGER DEFAULT 0;', () => {});
-    db.run('ALTER TABLE users ADD COLUMN user_id TEXT;', () => {});
-    db.run('ALTER TABLE users ADD COLUMN entity_version INTEGER DEFAULT 1;', () => {});
-    db.run("ALTER TABLE users ADD COLUMN tier TEXT DEFAULT 'VIP';", () => {});
   }
 });
+
+if (typeof db.configure === 'function') {
+  db.configure('busyTimeout', 5000);
+}
 
 // Promisify SQLite methods for async/await usage in server.js
 const query = (sql, params = []) => {
@@ -42,58 +36,96 @@ const query = (sql, params = []) => {
   });
 };
 
-// Configurar el esquema inicial si la BD es nueva
-const initDB = async () => {
-  if (isFirstRun) {
-    console.log('[DB] Inicializando tablas por primera vez...');
-    try {
-      await query(`
-        CREATE TABLE IF NOT EXISTS users (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          username TEXT NOT NULL UNIQUE,
-          password TEXT NOT NULL,
-          hwid TEXT,
-          alias TEXT,
-          expiration_date TEXT NOT NULL,
-          expires_at_ms INTEGER DEFAULT 0,
-          max_connections INTEGER DEFAULT 1,
-          bytes_used INTEGER DEFAULT 0,
-          data_limit_bytes INTEGER DEFAULT 0,
-          user_id TEXT,
-          entity_version INTEGER DEFAULT 1,
-          tier TEXT DEFAULT 'VIP',
-          status TEXT DEFAULT 'active',
-          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )
-      `);
-      
-      await query(`
-        CREATE TABLE IF NOT EXISTS admin_config (
-          key TEXT PRIMARY KEY,
-          value TEXT
-        )
-      `);
-
-      // Generar contraseña aleatoria
-      const randomPassword = require('node:crypto').randomBytes(18).toString('base64url');
-      await query(`INSERT INTO admin_config (key, value) VALUES ('admin_user', 'admin')`);
-      await query(`INSERT INTO admin_config (key, value) VALUES ('admin_pass', ?)`, [require('./backend-security').hashPassword(randomPassword)]);
-      await query(`INSERT INTO admin_config (key, value) VALUES ('needs_password_change', 'true')`);
-
-      console.log('\n=================================================');
-      console.log('✅ INSTALACIÓN COMPLETADA: PANEL WEB INICIADO');
-      console.log('👤 Usuario Admin: admin');
-      console.log(`🔑 Contraseña Temporal: ${randomPassword}`);
-      console.log('⚠️ DEBES CAMBIAR LA CONTRASEÑA EN TU PRIMER LOGIN!');
-      console.log('=================================================\n');
-
-      console.log('[DB] Tablas creadas correctamente.');
-    } catch (err) {
-      console.error('[DB] Error creando tablas:', err.message);
-      throw err;
+// Configurar WAL, busy_timeout, esquema, migraciones y seed inicial secuencialmente sin carrera isFirstRun
+const initDB = () => new Promise((resolve, reject) => {
+  let settled = false;
+  const fail = (err) => {
+    if (!settled) {
+      settled = true;
+      console.error('[DB] Error inicializando SQLite:', err.message);
+      reject(err);
     }
-  }
-};
+  };
+
+  db.serialize(() => {
+    db.run('PRAGMA journal_mode = WAL;', (err) => { if (err) fail(err); });
+    db.run('PRAGMA busy_timeout = 5000;', (err) => { if (err) fail(err); });
+    db.run('PRAGMA synchronous = NORMAL;', (err) => { if (err) fail(err); });
+
+    db.run(`
+      CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL UNIQUE,
+        password TEXT NOT NULL,
+        hwid TEXT,
+        alias TEXT,
+        expiration_date TEXT NOT NULL,
+        expires_at_ms INTEGER DEFAULT 0,
+        max_connections INTEGER DEFAULT 1,
+        bytes_used INTEGER DEFAULT 0,
+        data_limit_bytes INTEGER DEFAULT 0,
+        user_id TEXT,
+        entity_version INTEGER DEFAULT 1,
+        tier TEXT DEFAULT 'VIP',
+        multilogin_locked_until_ms INTEGER DEFAULT 0,
+        status TEXT DEFAULT 'active',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `, (err) => { if (err) fail(err); });
+
+    db.run(`
+      CREATE TABLE IF NOT EXISTS admin_config (
+        key TEXT PRIMARY KEY,
+        value TEXT
+      )
+    `, (err) => { if (err) fail(err); });
+
+    const migrations = [
+      'ALTER TABLE users ADD COLUMN alias TEXT;',
+      'ALTER TABLE users ADD COLUMN bytes_used INTEGER DEFAULT 0;',
+      'ALTER TABLE users ADD COLUMN data_limit_bytes INTEGER DEFAULT 0;',
+      'ALTER TABLE users ADD COLUMN expires_at_ms INTEGER DEFAULT 0;',
+      'ALTER TABLE users ADD COLUMN user_id TEXT;',
+      'ALTER TABLE users ADD COLUMN entity_version INTEGER DEFAULT 1;',
+      "ALTER TABLE users ADD COLUMN tier TEXT DEFAULT 'VIP';",
+      'ALTER TABLE users ADD COLUMN multilogin_locked_until_ms INTEGER DEFAULT 0;'
+    ];
+
+    for (const sql of migrations) {
+      db.run(sql, (err) => {
+        if (err && !/duplicate column name/i.test(err.message)) {
+          fail(err);
+        }
+      });
+    }
+
+    const randomPassword = require('node:crypto').randomBytes(18).toString('base64url');
+    const hashedPassword = require('./backend-security').hashPassword(randomPassword);
+
+    db.run("INSERT OR IGNORE INTO admin_config (key, value) VALUES ('admin_user', 'admin')", (err) => {
+      if (err) fail(err);
+    });
+    db.run("INSERT OR IGNORE INTO admin_config (key, value) VALUES ('admin_pass', ?)", [hashedPassword], function (err) {
+      if (err) return fail(err);
+      if (this.changes > 0) {
+        console.log('\n=================================================');
+        console.log('✅ INSTALACIÓN COMPLETADA: PANEL WEB INICIADO');
+        console.log('👤 Usuario Admin: admin');
+        console.log(`🔑 Contraseña Temporal: ${randomPassword}`);
+        console.log('⚠️ DEBES CAMBIAR LA CONTRASEÑA EN TU PRIMER LOGIN!');
+        console.log('=================================================\n');
+      }
+    });
+    db.run("INSERT OR IGNORE INTO admin_config (key, value) VALUES ('needs_password_change', 'true')", (err) => {
+      if (err) return fail(err);
+      try { fs.chmodSync(dbPath, 0o600); } catch (_) {}
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    });
+  });
+});
 
 const ready = initDB().then(async () => {
   try {

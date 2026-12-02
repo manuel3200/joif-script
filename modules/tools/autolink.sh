@@ -56,13 +56,32 @@ ejecutar_autolink() {
     echo -e "\n${blue}[2/5] Verificando OpenSSH de forma segura (sshd -t)...${plain}"
     [ -f /etc/shells ] && { grep -qxF '/bin/false' /etc/shells 2>/dev/null || echo '/bin/false' >> /etc/shells; }
     if [ -d /etc/ssh ]; then
-        mkdir -p /etc/ssh/sshd_config.d
-        cat << 'EOF' > /etc/ssh/sshd_config.d/01-password-auth.conf
+        mkdir -p /etc/ssh/sshd_config.d /run/sshd
+        chmod 0755 /run/sshd 2>/dev/null || true
+        local auth_conf="/etc/ssh/sshd_config.d/01-password-auth.conf"
+        local auth_bak=""
+        if [ -f "$auth_conf" ]; then
+            auth_bak="${auth_conf}.bak.$(date +%s).$$"
+            cp -a "$auth_conf" "$auth_bak"
+        fi
+        cat << 'EOF' > "$auth_conf"
 PasswordAuthentication yes
 KbdInteractiveAuthentication yes
 PermitEmptyPasswords no
+ClientAliveInterval 20
+ClientAliveCountMax 3
 EOF
-        safe_reload_ssh && echo -e "  ${green}✔ OpenSSH validado y recargado.${plain}"
+        if sshd -t 2>/dev/null; then
+            [ -n "$auth_bak" ] && rm -f "$auth_bak"
+            safe_reload_ssh && echo -e "  ${green}✔ OpenSSH validado y recargado.${plain}"
+        else
+            if [ -n "$auth_bak" ] && [ -f "$auth_bak" ]; then
+                mv -f "$auth_bak" "$auth_conf"
+            else
+                rm -f "$auth_conf"
+            fi
+            echo -e "  ${red}✖ Error: sshd -t falló. Se restauró la configuración OpenSSH anterior.${plain}"
+        fi
     fi
 
     local api_port
@@ -167,6 +186,45 @@ EOF
     fi
 }
 
+close_external_api_port() {
+    local port="${1:-3000}"
+    [[ "$port" =~ ^[0-9]+$ ]] || return 0
+    if command -v ufw >/dev/null 2>&1; then
+        ufw delete allow "${port}/tcp" >/dev/null 2>&1 || true
+        ufw delete allow "${port}" >/dev/null 2>&1 || true
+        ufw deny in proto tcp to any port "$port" >/dev/null 2>&1 || true
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        while iptables -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; do :; done
+        iptables -C INPUT ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null \
+            || iptables -I INPUT 1 ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null \
+            || true
+    fi
+    if command -v ip6tables >/dev/null 2>&1 && ip6tables -L INPUT -n >/dev/null 2>&1; then
+        while ip6tables -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; do :; done
+        ip6tables -C INPUT ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null \
+            || ip6tables -I INPUT 1 ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null \
+            || true
+    fi
+    persist_firewall
+}
+
+reopen_external_api_port() {
+    local port="${1:-3000}"
+    [[ "$port" =~ ^[0-9]+$ ]] || return 0
+    if command -v ufw >/dev/null 2>&1; then
+        ufw delete deny in proto tcp to any port "$port" >/dev/null 2>&1 || true
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        while iptables -D INPUT ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null; do :; done
+    fi
+    if command -v ip6tables >/dev/null 2>&1 && ip6tables -L INPUT -n >/dev/null 2>&1; then
+        while ip6tables -D INPUT ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null; do :; done
+    fi
+    ensure_firewall_port "$port" "tcp"
+    persist_firewall
+}
+
 configurar_auspex_sync() {
     local env_file="/root/joif-core/.env"
     touch "$env_file"
@@ -219,7 +277,7 @@ configurar_auspex_sync() {
                 pause; return 1
             fi
 
-            sed -i '/^AUSPEX_SYNC_URL=/d;/^AUSPEX_STANDBY_URL=/d;/^AUSPEX_SERVER_ID=/d;/^AUSPEX_NODE_TOKEN=/d' "$env_file"
+            sed -i '/^AUSPEX_SYNC_URL=/d;/^AUSPEX_STANDBY_URL=/d;/^AUSPEX_SERVER_ID=/d;/^AUSPEX_NODE_TOKEN=/d;/^OPERATING_MODE=/d' "$env_file"
             {
                 echo "AUSPEX_SYNC_URL=${in_url}"
                 [ -n "$in_stb" ] && echo "AUSPEX_STANDBY_URL=${in_stb}"
@@ -228,15 +286,33 @@ configurar_auspex_sync() {
             } >> "$env_file"
             chmod 600 "$env_file"
 
+            # En MANAGED el control multilogin lo gestiona Auspex Sync y el backend escucha en 127.0.0.1:3000
+            systemctl stop joif-limitador 2>/dev/null || true
+            systemctl disable joif-limitador 2>/dev/null || true
+            local managed_api_port
+            managed_api_port=$(get_api_port)
+            close_external_api_port "3000"
+            if [ -n "$managed_api_port" ] && [ "$managed_api_port" != "3000" ]; then
+                close_external_api_port "$managed_api_port"
+            fi
+
             # Aplicar firewall Anti-SSRF + SPAM + Torrent y reiniciar joif + joif-proxy
             bash /root/joif-core/modules/network/firewall_manager.sh --enable-default >/dev/null 2>&1 || true
             systemctl restart joif joif-proxy 2>/dev/null || true
             echo -e "\n  ${green}✔ Nodo pasado a modo MANAGED (${in_id} -> ${in_url}).${plain}"
-            echo -e "  ${gray}Puerto 80 bloqueado para /api/* y /panel; solo /check* y /health habilitados.${plain}"
+            echo -e "  ${gray}joif-limitador deshabilitado, puerto externo 3000/tcp cerrado y puerto 80 aislado a /check* y /health.${plain}"
             pause
             ;;
         2)
-            sed -i '/^AUSPEX_SYNC_URL=/d;/^AUSPEX_STANDBY_URL=/d;/^AUSPEX_SERVER_ID=/d;/^AUSPEX_NODE_TOKEN=/d' "$env_file"
+            sed -i '/^AUSPEX_SYNC_URL=/d;/^AUSPEX_STANDBY_URL=/d;/^AUSPEX_SERVER_ID=/d;/^AUSPEX_NODE_TOKEN=/d;/^OPERATING_MODE=/d' "$env_file"
+            # Limpiar claves de lease Auspex en SQLite para no dejar usuarios bloqueados al volver a STANDALONE
+            if [ -f "/root/joif-core/database.sqlite" ] && command -v sqlite3 >/dev/null 2>&1; then
+                sqlite3 -cmd ".timeout 5000" "/root/joif-core/database.sqlite" \
+                    "DELETE FROM admin_config WHERE key IN ('auspex_lease_expired', 'auspex_auth_lease_expires_at');" 2>/dev/null || true
+            fi
+            local standalone_api_port
+            standalone_api_port=$(get_api_port)
+            reopen_external_api_port "${standalone_api_port:-3000}"
             systemctl restart joif joif-proxy 2>/dev/null || true
             echo -e "\n  ${yellow}● Nodo restaurado a modo STANDALONE autónomo.${plain}"
             pause

@@ -59,3 +59,98 @@ test('purgeExpiredDemos deletes only demos expired past 24h grace period', async
   assert.deepEqual(summary.users, ['demo-old']);
   assert.deepEqual(deletedIds, [10]);
 });
+
+test('VPS-09: reconciler ignores MANAGED offline lease flags when running in STANDALONE mode', async () => {
+  const prevUrl = process.env.AUSPEX_SYNC_URL;
+  const prevTok = process.env.AUSPEX_NODE_TOKEN;
+  delete process.env.AUSPEX_SYNC_URL;
+  delete process.env.AUSPEX_NODE_TOKEN;
+  try {
+    const now = Date.parse('2026-12-02T12:00:00Z');
+    const cmds = [];
+    const db = {
+      async getConfig(k) {
+        if (k === 'auspex_lease_expired') return '1';
+        if (k === 'auspex_auth_lease_expires_at') return String(now - 60000);
+        return '0';
+      },
+      async query(sql) {
+        if (sql.startsWith('SELECT')) {
+          return {
+            rows: [{
+              id: 1,
+              username: 'standalone_user',
+              expiration_date: '2099-01-01T00:00:00Z',
+              expires_at_ms: now + 86400000,
+              status: 'active',
+              bytes_used: 0,
+              data_limit_bytes: 0
+            }]
+          };
+        }
+        return { rowCount: 1 };
+      }
+    };
+    const system = async (cmd, args) => {
+      cmds.push([cmd, ...args].join(' '));
+      if (cmd === 'getent') return 'standalone_user:x:1001:1001::/home/standalone_user:/bin/false';
+      return '';
+    };
+    const summary = await reconcileAccounts(db, system, now);
+    assert.deepEqual(summary, { expired: 0, quota_exhausted: 0, missing: 0, errors: 0 });
+    assert.ok(!cmds.some((c) => c.includes('usermod -L')), 'STANDALONE no debe bloquear usuarios por lease MANAGED');
+  } finally {
+    if (prevUrl !== undefined) process.env.AUSPEX_SYNC_URL = prevUrl;
+    if (prevTok !== undefined) process.env.AUSPEX_NODE_TOKEN = prevTok;
+  }
+});
+
+test('VPS-29: reconciler re-reads SQLite row inside linuxMutex and skips deletion if SYNC_DELTA renewed account', async () => {
+  const security = require('./backend-security');
+  const now = Date.parse('2026-12-02T12:00:00Z');
+  const rowState = {
+    id: 42,
+    username: 'renewed_vip',
+    expiration_date: '2026-12-02T11:59:00Z',
+    expires_at_ms: now - 60000,
+    status: 'active',
+    bytes_used: 0,
+    data_limit_bytes: 0
+  };
+  const writes = [];
+  const cmds = [];
+  const db = {
+    async query(sql, params) {
+      if (sql.startsWith('SELECT')) {
+        return { rows: [{ ...rowState }] };
+      }
+      writes.push({ sql, params });
+      return { rowCount: 1 };
+    }
+  };
+  const system = async (cmd, args) => {
+    cmds.push([cmd, ...args].join(' '));
+    if (cmd === 'getent') return 'renewed_vip:x:1005:1005::/home/renewed_vip:/bin/false';
+    return '';
+  };
+
+  // Simular SYNC_DELTA reteniendo linuxMutex y renovando expires_at_ms en SQLite justo antes de que reconciler ejecute userdel
+  let releaseDelta;
+  const deltaLockPromise = security.linuxMutex(async () => {
+    await new Promise((resolve) => { releaseDelta = resolve; });
+    rowState.expiration_date = '2027-01-01T00:00:00Z';
+    rowState.expires_at_ms = now + 30 * 86400000;
+    rowState.status = 'active';
+  });
+
+  const reconcilePromise = reconcileAccounts(db, system, now);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  releaseDelta();
+  await deltaLockPromise;
+  const summary = await reconcilePromise;
+
+  assert.equal(summary.expired, 0);
+  assert.equal(writes.length, 0);
+  assert.ok(!cmds.some((c) => c.includes('userdel')), 'No debe borrar una cuenta renovada concurrentemente');
+  assert.ok(!cmds.some((c) => c.includes('pkill')), 'No debe matar sesiones de una cuenta renovada concurrentemente');
+});

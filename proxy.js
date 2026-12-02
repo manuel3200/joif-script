@@ -1,6 +1,7 @@
 'use strict';
 
 const net = require('node:net');
+const path = require('node:path');
 try { require('dotenv').config(); } catch {}
 const security = require('./backend-security');
 
@@ -46,17 +47,71 @@ function parseTarget(headerValue, defaultPort) {
   return defaultPort;
 }
 
+function parseAndValidateRequestLine(firstLine) {
+  if (typeof firstLine !== 'string') return { valid: false };
+  const parts = firstLine.trim().split(/\s+/);
+  const method = (parts[0] || '').toUpperCase();
+  const rawTarget = parts[1] || '';
+  if (!method || !rawTarget) return { valid: true, method, normalizedPath: '', rawTarget };
+
+  const rawPath = rawTarget.split(/[?#]/)[0];
+  if (
+    rawPath.includes('..') ||
+    rawPath.includes('\\') ||
+    rawPath.includes('\0') ||
+    /%(?:2e|2f|5c|00)/i.test(rawPath)
+  ) {
+    return { valid: false };
+  }
+
+  let pathOnly = rawPath;
+  if (/^https?:\/\//i.test(rawPath)) {
+    const schemeEnd = rawPath.indexOf('://') + 3;
+    const slashIdx = rawPath.indexOf('/', schemeEnd);
+    pathOnly = slashIdx === -1 ? '/' : rawPath.slice(slashIdx);
+  }
+
+  let decoded = pathOnly;
+  try {
+    decoded = decodeURIComponent(pathOnly);
+  } catch (_) {
+    return { valid: false };
+  }
+
+  if (
+    decoded.includes('..') ||
+    decoded.includes('\\') ||
+    decoded.includes('\0') ||
+    /%(?:2e|2f|5c|00)/i.test(decoded)
+  ) {
+    return { valid: false };
+  }
+
+  let normalizedPath = decoded;
+  if (normalizedPath.startsWith('/')) {
+    normalizedPath = normalizedPath.replace(/\/{2,}/g, '/');
+    const posixNorm = path.posix.normalize(normalizedPath);
+    if (posixNorm.includes('..')) return { valid: false };
+    // Preserve single trailing slash semantics for '/api/check/' vs '/api/check'
+    normalizedPath = (normalizedPath.length > 1 && normalizedPath.endsWith('/') && !posixNorm.endsWith('/'))
+      ? posixNorm + '/'
+      : posixNorm;
+  }
+
+  return { valid: true, method, decodedPath: normalizedPath, normalizedPath, rawTarget };
+}
+
 function rewriteBufferWithSignedClientIp(buffer, headerEnd, delimiterLength, remoteIp, secret) {
   const headerText = buffer.subarray(0, headerEnd).toString('latin1');
   const bodyPart = buffer.subarray(headerEnd + delimiterLength);
   const lines = headerText.split(/\r?\n/);
+  const reqMethod = ((lines[0] || '').trim().split(/\s+/)[0] || '').toUpperCase();
+  const dropBody = reqMethod === 'GET' || reqMethod === 'HEAD' || reqMethod === 'OPTIONS';
   const filtered = lines.filter((line, idx) => {
     if (idx === 0) return true;
-    const lower = line.toLowerCase();
-    return !lower.startsWith('x-joif-client-ip:') &&
-      !lower.startsWith('x-joif-client-ts:') &&
-      !lower.startsWith('x-joif-client-sig:');
+    return !/^\s*(x-joif-client-ip|x-joif-client-ts|x-joif-client-sig|connection|keep-alive|proxy-connection)\s*:/i.test(line);
   });
+  filtered.push('Connection: close');
   if (secret) {
     const signed = security.signProxyClientIp(secret, remoteIp || 'unknown');
     filtered.push(`X-Joif-Client-IP: ${signed.ip}`);
@@ -64,7 +119,7 @@ function rewriteBufferWithSignedClientIp(buffer, headerEnd, delimiterLength, rem
     filtered.push(`X-Joif-Client-Sig: ${signed.sig}`);
   }
   const rebuiltHeader = Buffer.from(filtered.join('\r\n') + '\r\n\r\n', 'latin1');
-  return bodyPart.length > 0 ? Buffer.concat([rebuiltHeader, bodyPart]) : rebuiltHeader;
+  return (!dropBody && bodyPart.length > 0) ? Buffer.concat([rebuiltHeader, bodyPart]) : rebuiltHeader;
 }
 
 function createProxyServer(options = {}) {
@@ -122,45 +177,94 @@ function createProxyServer(options = {}) {
     const handshakeTimeout = setTimeout(() => {
       clientSocket.destroy();
     }, 10000);
+    const clearHandshakeTimer = () => clearTimeout(handshakeTimeout);
+    clientSocket.on('close', clearHandshakeTimer);
 
     let chunks = [];
     let totalLength = 0;
+    let tail = Buffer.alloc(0);
 
     const onData = async (chunk) => {
-      chunks.push(chunk);
+      const prevLength = totalLength;
       totalLength += chunk.length;
 
-      const buffer = Buffer.concat(chunks, totalLength);
-      let headerEnd = buffer.indexOf('\r\n\r\n');
-      let delimiterLength = 4;
+      // Escanear delimitador sin Buffer.concat O(N^2) y validando límite de 16 KB antes de concatenar
+      const maxSearchInChunk = Math.max(0, 16384 + 4 - prevLength);
+      const searchSlice = chunk.length > maxSearchInChunk ? chunk.subarray(0, maxSearchInChunk) : chunk;
+      const searchBuf = tail.length > 0 ? Buffer.concat([tail, searchSlice]) : searchSlice;
 
-      if (headerEnd === -1) {
-        headerEnd = buffer.indexOf('\n\n');
+      let relEnd = searchBuf.indexOf('\r\n\r\n');
+      let delimiterLength = 4;
+      if (relEnd === -1) {
+        relEnd = searchBuf.indexOf('\n\n');
         delimiterLength = 2;
       }
 
-      // Si no han llegado las cabeceras completas y no supera 16 KB, esperar siguiente paquete
-      if (headerEnd === -1) {
+      if (relEnd === -1) {
         if (totalLength > 16384) {
-          clearTimeout(handshakeTimeout);
+          clearHandshakeTimer();
           clientSocket.removeListener('data', onData);
+          chunks = [];
+          tail = Buffer.alloc(0);
           clientSocket.destroy();
+          return;
         }
+        chunks.push(chunk);
+        const tailStart = Math.max(0, searchBuf.length - 3);
+        tail = Buffer.from(searchBuf.subarray(tailStart));
         return;
       }
 
+      const headerEnd = prevLength - tail.length + relEnd;
+      if (headerEnd > 16384) {
+        clearHandshakeTimer();
+        clientSocket.removeListener('data', onData);
+        chunks = [];
+        tail = Buffer.alloc(0);
+        clientSocket.destroy();
+        return;
+      }
+
+      chunks.push(chunk);
+
       // Cabeceras completas recibidas
-      clearTimeout(handshakeTimeout);
+      clearHandshakeTimer();
       clientSocket.removeListener('data', onData);
+
+      const buffer = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalLength);
+      chunks = [];
+      tail = Buffer.alloc(0);
 
       const headerText = buffer.subarray(0, headerEnd).toString('latin1');
       const remainingBytes = buffer.subarray(headerEnd + delimiterLength);
 
       const firstLine = headerText.split(/\r?\n/)[0] || '';
-      const isPublicCheckOrHealth = /^(GET|POST|OPTIONS|HEAD)\s+(\/api\/check(?:\/|\?|\s|$)|\/check(?:\/|\?|\s|$)|\/checkUser(?:\/|\?|\s|$)|\/api\/checkUser(?:\/|\?|\s|$)|\/health(?:\/|\?|\s|$)|\/api\/health(?:\/|\?|\s|$))/i.test(firstLine);
-      const isAdminApiOrPanel = /^(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)\s+(\/api\/|\/panel(?:\/|\?|\s|$))/i.test(firstLine);
+      const reqLine = parseAndValidateRequestLine(firstLine);
+      if (!reqLine.valid) {
+        try {
+          clientSocket.write(
+            'HTTP/1.1 400 Bad Request\r\n' +
+            'Content-Type: application/json\r\n' +
+            'Connection: close\r\n\r\n' +
+            '{"error":"Ruta HTTP inválida."}\r\n'
+          );
+          clientSocket.destroy();
+        } catch (_) {}
+        return;
+      }
 
-      // En modo MANAGED, cerrar puerta trasera del puerto 80: solo permitir /check* y /health hacia :3000
+      const isReadOrPost = /^(GET|POST|OPTIONS|HEAD)$/.test(reqLine.method);
+      const isHttpMethod = /^(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)$/.test(reqLine.method);
+      const isBodilessMethod = reqLine.method === 'GET' || reqLine.method === 'HEAD' || reqLine.method === 'OPTIONS';
+
+      // Evaluar exclusivamente sobre reqLine.method y reqLine.decodedPath (decodificado, sin query string, anclado ^...$)
+      // En modo MANAGED: NO permitir GET /api/check ni /check sin :id (son rutas admin en server.js)
+      const isPublicCheckOrHealth = isReadOrPost &&
+        /^\/(?:api\/check\/[^/]+|check\/[^/]+|checkuser(?:\/[^/]+)?|api\/checkuser(?:\/[^/]+)?|health|api\/health)$/i.test(reqLine.decodedPath);
+      const isAdminApiOrPanel = isHttpMethod &&
+        /^\/(?:api(?:\/.*)?|panel(?:\/.*)?|check(?:\/.*)?)$/i.test(reqLine.decodedPath);
+
+      // En modo MANAGED, cerrar puerta trasera del puerto 80: solo permitir /check/:id, /checkUser*, /health* hacia :3000
       if (managedMode && isAdminApiOrPanel && !isPublicCheckOrHealth) {
         try {
           clientSocket.write(
@@ -175,6 +279,7 @@ function createProxyServer(options = {}) {
       }
 
       if (isPublicCheckOrHealth || (!managedMode && isAdminApiOrPanel)) {
+        if (clientSocket.destroyed) return;
         const forwardedBuffer = rewriteBufferWithSignedClientIp(
           buffer,
           headerEnd,
@@ -183,17 +288,42 @@ function createProxyServer(options = {}) {
           ipSignSecret
         );
         const apiSocket = net.createConnection({ port: apiPort, host: '127.0.0.1' }, () => {
+          if (clientSocket.destroyed) {
+            apiSocket.destroy();
+            return;
+          }
           apiSocket.write(forwardedBuffer);
-          clientSocket.pipe(apiSocket);
+          if (!isBodilessMethod) {
+            clientSocket.pipe(apiSocket);
+          }
           apiSocket.pipe(clientSocket);
         });
+        apiSocket.setTimeout(15000, () => apiSocket.destroy());
         apiSocket.on('error', () => {
           try {
-            clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nAPI local inalcanzable.\r\n');
+            if (!clientSocket.destroyed) {
+              clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nAPI local inalcanzable.\r\n');
+            }
             clientSocket.destroy();
           } catch (_) {}
         });
         clientSocket.on('error', () => {
+          try { apiSocket.destroy(); } catch (_) {}
+        });
+        apiSocket.on('close', (hadError) => {
+          if (hadError || clientSocket.writableLength === 0) {
+            clientSocket.destroy();
+          } else {
+            clientSocket.end();
+            const flushTimer = setTimeout(() => clientSocket.destroy(), 2000);
+            if (typeof flushTimer.unref === 'function') flushTimer.unref();
+            clientSocket.once('finish', () => {
+              clearTimeout(flushTimer);
+              clientSocket.destroy();
+            });
+          }
+        });
+        clientSocket.on('close', () => {
           try { apiSocket.destroy(); } catch (_) {}
         });
         return;
@@ -201,18 +331,25 @@ function createProxyServer(options = {}) {
 
       // Multiplexado opcional V2Ray / Xray WebSocket por ruta (ej. GET /v2ray HTTP/1.1 -> 127.0.0.1:V2RAY_PORT)
       if (v2rayPort > 0 && v2rayPort < 65536) {
-        const reqPath = (firstLine.split(/\s+/)[1] || '').split('?')[0];
-        if (reqPath === v2rayPath || reqPath.startsWith(v2rayPath + '/')) {
+        if (reqLine.decodedPath === v2rayPath || reqLine.decodedPath.startsWith(v2rayPath + '/')) {
+          if (clientSocket.destroyed) return;
           const v2Socket = net.createConnection({ port: v2rayPort, host: '127.0.0.1' }, () => {
+            if (clientSocket.destroyed) {
+              v2Socket.destroy();
+              return;
+            }
             v2Socket.setNoDelay(true);
             v2Socket.setKeepAlive(true, 15000);
             v2Socket.write(buffer);
             clientSocket.pipe(v2Socket);
             v2Socket.pipe(clientSocket);
           });
+          v2Socket.setTimeout(300000, () => v2Socket.destroy());
           v2Socket.on('error', () => {
             try {
-              clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBackend V2Ray local inalcanzable.\r\n');
+              if (!clientSocket.destroyed) {
+                clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBackend V2Ray local inalcanzable.\r\n');
+              }
               clientSocket.destroy();
             } catch (_) {}
           });
@@ -242,35 +379,38 @@ function createProxyServer(options = {}) {
 
       // 4. En modo MANAGED con lease offline vencido: bloquear nuevos logins/túneles sin cortar sesiones activas
       if (await checkManagedLeaseExpired()) {
+        if (clientSocket.destroyed) return;
         clientSocket.write(
           'HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nNodo sin sincronización con Auspex (lease offline vencido).\r\n'
         );
         clientSocket.destroy();
         return;
       }
+      if (clientSocket.destroyed) return;
 
-      // 4b. Validación de HWID contra SQLite si se proporcionó (soporta HWID directo, v_<24hex> y h_<24hex>)
+      // 4b. Validación de HWID contra SQLite si se proporcionó (soporta multi-asiento HWID, v_<24hex> y h_<24hex>)
       if (hwid && database) {
         try {
           let derived = hwid;
           try { derived = security.deriveHwidUsername(hwid); } catch (_) {}
           const result = await database.query(
-            'SELECT username, status, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes FROM users WHERE hwid = ? COLLATE NOCASE OR username = ? COLLATE NOCASE OR username = ? COLLATE NOCASE LIMIT 1',
+            'SELECT username, status, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes, COALESCE(multilogin_locked_until_ms, 0) AS multilogin_locked_until_ms FROM users WHERE hwid = ? COLLATE NOCASE OR username = ? COLLATE NOCASE OR username = ? COLLATE NOCASE LIMIT 50',
             [hwid, hwid, derived]
           );
+          if (clientSocket.destroyed) return;
 
-          if (!result || result.rowCount === 0) {
+          if (!result || result.rowCount === 0 || !Array.isArray(result.rows) || result.rows.length === 0) {
             clientSocket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nDispositivo no autorizado.\r\n');
             clientSocket.destroy();
             return;
           }
 
-          const user = result.rows[0];
-          const expires = Number(user.expires_at_ms) > 0 ? Number(user.expires_at_ms) : Date.parse(user.expiration_date);
-          const limitBytes = Number(user.data_limit_bytes) > 0 ? Number(user.data_limit_bytes) : 0;
-          const usedBytes = Number(user.bytes_used) > 0 ? Number(user.bytes_used) : 0;
-          const quotaExceeded = limitBytes > 0 && usedBytes >= limitBytes;
-          if (user.status !== 'active' || (Number.isFinite(expires) && expires <= Date.now()) || quotaExceeded || security.isMultiloginLocked(user.username)) {
+          const selected = typeof security.selectBestMatchingUser === 'function'
+            ? security.selectBestMatchingUser(result.rows, hwid, derived)
+            : null;
+          const isValid = selected ? selected.activeValid : false;
+
+          if (!isValid) {
             clientSocket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nCuenta suspendida o expirada.\r\n');
             clientSocket.destroy();
             return;
@@ -282,11 +422,17 @@ function createProxyServer(options = {}) {
         }
       }
 
+      if (clientSocket.destroyed) return;
+
       // 5. Determinar puerto de destino seguro (local 127.0.0.1)
       const targetPort = parseTarget(realHost, defaultSshPort);
 
-      // 6. Conexión rápida a SSH / Dropbear local
+      // 6. Conexión rápida a SSH / Dropbear local (sin timeout corto para preservar túneles SSH en reposo)
       const sshSocket = net.createConnection({ port: targetPort, host: '127.0.0.1' }, () => {
+        if (clientSocket.destroyed) {
+          sshSocket.destroy();
+          return;
+        }
         sshSocket.setNoDelay(true);
         sshSocket.setKeepAlive(true, 15000);
 
@@ -379,4 +525,4 @@ if (require.main === module) {
   process.on('SIGTERM', shutdown);
 }
 
-module.exports = { createProxyServer, parseTarget, parsePorts, rewriteBufferWithSignedClientIp, RESPONSE_101 };
+module.exports = { createProxyServer, parseTarget, parsePorts, parseAndValidateRequestLine, rewriteBufferWithSignedClientIp, RESPONSE_101 };

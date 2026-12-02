@@ -18,15 +18,48 @@ const sendInternalError = (res, tag, err) => (
 );
 
 const app = express();
+if (typeof app.disable === 'function') app.disable('x-powered-by');
 app.use(cors());
 app.use(express.json({ limit: '100kb' }));
 if (typeof express.urlencoded === 'function') app.use(express.urlencoded({ extended: false, limit: '100kb' }));
 
-// Servir el panel web ligero estático (en :3000 raíz y en /panel para acceso por puerto 80)
+// En modo MANAGED, bloquear el panel web local (defensa en profundidad frente a acceso directo a :3000)
+const MANAGED_PANEL_DISABLED_ERROR = {
+  error: 'Panel web local deshabilitado en modo MANAGED. Usa panel.joif.net.'
+};
+function isLocalPanelPath(reqPath) {
+  let clean = String(reqPath || '/');
+  try { clean = decodeURIComponent(clean); } catch (_) {}
+  clean = clean.replace(/\/{2,}/g, '/').toLowerCase();
+  return clean === '/' ||
+    clean === '/panel' ||
+    clean.startsWith('/panel/') ||
+    clean === '/login.html' ||
+    clean === '/index.html' ||
+    clean === '/change-password.html' ||
+    clean === '/styles.css';
+}
+app.use((req, res, next) => {
+  const mode = typeof security.getOperatingMode === 'function' ? security.getOperatingMode(process.env) : 'STANDALONE';
+  if (mode === 'MANAGED' && isLocalPanelPath(req.path)) {
+    return res.status(403).json(MANAGED_PANEL_DISABLED_ERROR);
+  }
+  next();
+});
+
+// Servir el panel web ligero estático solo en modo STANDALONE (en :3000 raíz y en /panel para acceso por puerto 80)
 const publicDir = path.join(__dirname, 'public');
-app.use(express.static(publicDir));
-app.get('/panel', (req, res) => res.redirect(302, '/panel/'));
-app.use('/panel', express.static(publicDir));
+const initialOperatingMode = typeof security.getOperatingMode === 'function' ? security.getOperatingMode(process.env) : 'STANDALONE';
+if (initialOperatingMode === 'MANAGED') {
+  app.get(['/', '/panel', '/login.html', '/index.html', '/change-password.html'], (req, res) => {
+    return res.status(403).json(MANAGED_PANEL_DISABLED_ERROR);
+  });
+  app.use('/panel', (req, res) => res.status(403).json(MANAGED_PANEL_DISABLED_ERROR));
+} else {
+  app.use(express.static(publicDir));
+  app.get('/panel', (req, res) => res.redirect(302, '/panel/'));
+  app.use('/panel', express.static(publicDir));
+}
 
 const loginLimiter = typeof security.createRateLimiter === 'function'
   ? security.createRateLimiter({ windowMs: 15 * 60 * 1000, max: 12 })
@@ -84,13 +117,16 @@ const authMiddleware = (req, res, next) => {
 
 // Autenticación del Panel Web (con rate-limit anti fuerza bruta)
 app.post('/api/auth/login', async (req, res) => {
-  const rate = loginLimiter(clientIp(req));
-  if (!rate.allowed) {
-    res.set('Retry-After', String(rate.retryAfterSec));
-    return res.status(429).json({ error: 'Demasiados intentos de acceso. Intenta nuevamente más tarde.' });
-  }
-  const { username, password } = req.body;
   try {
+    const rate = loginLimiter(clientIp(req));
+    if (!rate.allowed) {
+      res.set('Retry-After', String(rate.retryAfterSec));
+      return res.status(429).json({ error: 'Demasiados intentos de acceso. Intenta nuevamente más tarde.' });
+    }
+    const { username, password } = req.body || {};
+    if (typeof username !== 'string' || typeof password !== 'string') {
+      return res.status(401).json({ error: 'Credenciales incorrectas' });
+    }
     const userRes = await db.query("SELECT value FROM admin_config WHERE key = 'admin_user'");
     const passRes = await db.query("SELECT value FROM admin_config WHERE key = 'admin_pass'");
     const needsChangeRes = await db.query("SELECT value FROM admin_config WHERE key = 'needs_password_change'");
@@ -114,9 +150,9 @@ app.post('/api/auth/login', async (req, res) => {
 
 // Cambio de contraseña obligatorio
 app.post('/api/auth/change-password', authMiddleware, async (req, res) => {
-  const { newPassword } = req.body;
-  if (typeof newPassword !== 'string' || newPassword.length < 12 || newPassword.length > 256) return res.status(400).json({ error: 'La contraseña debe tener entre 12 y 256 caracteres.' });
   try {
+    const { newPassword } = req.body || {};
+    if (typeof newPassword !== 'string' || newPassword.length < 12 || newPassword.length > 256) return res.status(400).json({ error: 'La contraseña debe tener entre 12 y 256 caracteres.' });
     await db.query("UPDATE admin_config SET value = ? WHERE key = 'admin_pass'", [security.hashPassword(newPassword)]);
     await db.query("UPDATE admin_config SET value = 'false' WHERE key = 'needs_password_change'");
     res.json({ success: true });
@@ -127,7 +163,7 @@ app.post('/api/auth/change-password', authMiddleware, async (req, res) => {
 
 app.post('/api/users/:username/config', authMiddleware, async (req, res) => {
   try {
-    const host = req.body.host;
+    const host = (req.body || {}).host;
     if (typeof host !== 'string' || host.length > 253 || !/^[A-Za-z0-9.-]+$/.test(host)) return res.status(400).json({ error: 'Host SSH inválido.' });
     const result = await db.query('SELECT username, password, hwid, status, expiration_date FROM users WHERE username = ?', [req.params.username]);
     const user = result.rows[0];
@@ -176,8 +212,8 @@ app.get('/api/users', authMiddleware, async (req, res) => {
 app.post('/api/users', authMiddleware, async (req, res) => {
   let account, dataLimitBytes = 0;
   try {
-    account = security.validateAccount(req.body);
-    dataLimitBytes = typeof security.parseDataLimitBytes === 'function' ? security.parseDataLimitBytes(req.body) : 0;
+    account = security.validateAccount(req.body || {});
+    dataLimitBytes = typeof security.parseDataLimitBytes === 'function' ? security.parseDataLimitBytes(req.body || {}) : 0;
   } catch (e) { return res.status(400).json({ error: e.message }); }
   let created = false;
   try {
@@ -228,7 +264,7 @@ app.delete('/api/users/:username', authMiddleware, async (req, res) => {
     const nativeName = security.linuxName(row.username);
     if (process.platform === 'linux') {
       await withLinuxMutex(async () => {
-        try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', nativeName]); } catch (e) { if (e.exitCode !== 1) throw e; }
+        try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', nativeName]); } catch (e) { if (e.exitCode !== 1 && e.exitCode !== 2) throw e; }
         let exists = true;
         try { await security.run('getent', ['passwd', nativeName]); } catch (e) { if (e.exitCode === 2) exists = false; else throw e; }
         if (exists) await security.run('sudo', ['-n', 'userdel', '-f', '--', nativeName]);
@@ -278,7 +314,7 @@ app.post('/api/users/:username/revoke', authMiddleware, async (req, res) => {
       await withLinuxMutex(async () => {
         await security.run('sudo', ['-n', 'usermod', '-L', '--', nativeName]);
         await security.run('sudo', ['-n', 'chage', '-E', '0', '--', nativeName]);
-        try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', nativeName]); } catch (e) { if (e.exitCode !== 1) throw e; }
+        try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', nativeName]); } catch (e) { if (e.exitCode !== 1 && e.exitCode !== 2) throw e; }
       });
     }
     await db.query("UPDATE users SET status = 'revoked' WHERE id = ?", [row.id]);
@@ -306,7 +342,7 @@ app.post('/api/users/:username/unlock', authMiddleware, async (req, res) => {
         await security.run('sudo', ['-n', 'chage', '-E', chageDate, '--', nativeName]);
       });
     }
-    await db.query("UPDATE users SET status = 'active' WHERE id = ?", [row.id]);
+    await db.query("UPDATE users SET status = 'active', multilogin_locked_until_ms = 0 WHERE id = ?", [row.id]);
     if (typeof security.clearMultiloginLock === 'function') security.clearMultiloginLock(row.username);
     res.json({ message: 'Cuenta reactivada con éxito.' });
   } catch (e) { return sendInternalError(res, 'POST /api/users/:username/unlock', e); }
@@ -338,7 +374,7 @@ const handlePatchUser = async (req, res) => {
       if (dup.rowCount) return res.status(409).json({ error: 'El nuevo HWID ya está asignado a otra cuenta.' });
       if (process.platform === 'linux') {
         await withLinuxMutex(async () => {
-          try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', currentNative]); } catch (e) { if (e.exitCode !== 1) throw e; }
+          try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', currentNative]); } catch (e) { if (e.exitCode !== 1 && e.exitCode !== 2) throw e; }
           await security.run('sudo', ['-n', 'usermod', '-l', patch.hwid, '--', currentNative]);
           await security.run('sudo', ['-n', 'chpasswd'], patch.hwid + ':' + patch.hwid + '\n');
         });
@@ -554,22 +590,29 @@ async function handleCheckUser(id, req, res) {
   const target = id.trim();
   try {
     if (trafficCollector) {
-      try { await trafficCollector.flushToDb(db); } catch (_) {}
+      try { await trafficCollector.flushToDb(db, { minIntervalMs: 5000 }); } catch (_) {}
     }
     let derivedHwid = target;
     if (typeof security.deriveHwidUsername === 'function') {
       try { derivedHwid = security.deriveHwidUsername(target); } catch (_) {}
     }
     const userRes = await db.query(
-      'SELECT username, hwid, alias, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, max_connections, status, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE OR username = ? COLLATE NOCASE LIMIT 1',
+      'SELECT username, hwid, alias, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, max_connections, status, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes, COALESCE(multilogin_locked_until_ms, 0) AS multilogin_locked_until_ms FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE OR username = ? COLLATE NOCASE LIMIT 50',
       [target, target, derivedHwid]
     );
-    if (userRes.rowCount === 0) {
+    if (!userRes || userRes.rowCount === 0 || !Array.isArray(userRes.rows) || userRes.rows.length === 0) {
       return res.status(404).json({ error: 'Usuario no encontrado' });
     }
 
-    const user = userRes.rows[0];
-    if (typeof security.isMultiloginLocked === 'function' && security.isMultiloginLocked(user.username)) {
+    const selected = typeof security.selectBestMatchingUser === 'function'
+      ? security.selectBestMatchingUser(userRes.rows, target, derivedHwid)
+      : null;
+    const user = selected ? selected.user : userRes.rows[0];
+    const isLocked = selected
+      ? selected.isLocked
+      : ((typeof security.isMultiloginLocked === 'function' && security.isMultiloginLocked(user.username)) || Number(user.multilogin_locked_until_ms || 0) > Date.now());
+
+    if (isLocked) {
       return res.status(403).json({
         error: 'Sesión bloqueada temporalmente por multilogin.',
         status: 'multilogin_locked',
@@ -577,12 +620,13 @@ async function handleCheckUser(id, req, res) {
       });
     }
 
-    const bytesUsed = Number(user.bytes_used) > 0 ? Number(user.bytes_used) : 0;
-    const limitBytes = Number(user.data_limit_bytes) > 0 ? Number(user.data_limit_bytes) : 0;
+    const bytesUsed = selected ? selected.usedBytes : (Number(user.bytes_used) > 0 ? Number(user.bytes_used) : 0);
+    const limitBytes = selected ? selected.limitBytes : (Number(user.data_limit_bytes) > 0 ? Number(user.data_limit_bytes) : 0);
     const formattedUsage = typeof security.formatTrafficBytes === 'function' ? security.formatTrafficBytes(bytesUsed) : '0.00 MB';
     const formattedLimit = typeof security.formatDataLimit === 'function' ? security.formatDataLimit(limitBytes) : 'Ilimitado';
 
-    if (user.status === 'quota_exhausted' || (limitBytes > 0 && bytesUsed >= limitBytes)) {
+    const quotaExceeded = selected ? selected.quotaExceeded : (user.status === 'quota_exhausted' || (limitBytes > 0 && bytesUsed >= limitBytes));
+    if (quotaExceeded) {
       return res.status(403).json({
         error: 'Cuota de datos agotada',
         status: 'quota_exhausted',
@@ -594,8 +638,9 @@ async function handleCheckUser(id, req, res) {
       });
     }
 
-    const expiresAtMs = Number(user.expires_at_ms) > 0 ? Number(user.expires_at_ms) : Date.parse(user.expiration_date);
-    if (user.status !== 'active' || !Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
+    const expiresAtMs = selected ? selected.expiresAtMs : (Number(user.expires_at_ms) > 0 ? Number(user.expires_at_ms) : Date.parse(user.expiration_date));
+    const activeValid = selected ? selected.activeValid : (user.status === 'active' && Number.isFinite(expiresAtMs) && expiresAtMs > Date.now());
+    if (!activeValid) {
       return res.status(403).json({ error: 'Cuenta vencida o revocada.' });
     }
     const linuxUser = user.username;
@@ -655,6 +700,21 @@ app.post(['/checkUser', '/checkuser', '/api/checkUser', '/api/checkuser'], (req,
   return handleCheckUser(id, req, res);
 });
 
+// Middleware global de errores: no exponer stack traces ni detalles internos en respuestas HTTP
+app.use((err, req, res, next) => {
+  if (!err) return next();
+  if ((err instanceof SyntaxError || err.type === 'entity.parse.failed') && (err.status === 400 || err.statusCode === 400)) {
+    return res.status(400).json({ error: 'JSON inválido.' });
+  }
+  if (err.type === 'entity.too.large' || err.status === 413) {
+    return res.status(413).json({ error: 'Cuerpo de petición demasiado grande.' });
+  }
+  if (err.status === 400 || err.statusCode === 400) {
+    return res.status(400).json({ error: 'Solicitud inválida.' });
+  }
+  return sendInternalError(res, 'EXPRESS', err);
+});
+
 // BadVPN UDPGW es gestionado de forma modular e independiente por systemd (badvpn-7300 / badvpn-7200)
 require('./account-reconciler').startReconciler(db);
 
@@ -666,16 +726,27 @@ if (trafficCollector && typeof setInterval === 'function') {
 }
 
 const PORT = process.env.PORT || 3000;
-(db.ready || Promise.resolve()).then(() => app.listen(PORT, () => {
+const isMainModule = typeof module === 'undefined' || (typeof require !== 'undefined' && require.main === module);
+if (isMainModule) {
   const mode = typeof security.getOperatingMode === 'function' ? security.getOperatingMode(process.env) : 'STANDALONE';
-  console.log(`Edge Node Manager & Web Panel Backend ejecutándose en http://localhost:${PORT} (Modo: ${mode})`);
-  if (mode === 'MANAGED') {
-    try {
-      const { createAuspexClient } = require('./auspex-client');
-      const client = createAuspexClient({ db, trafficCollector, security, env: process.env });
-      client.start();
-    } catch (e) {
-      console.error('[AUSPEX] No se pudo iniciar cliente WSS:', e.message);
+  const bindHost = process.env.BIND_HOST
+    ? String(process.env.BIND_HOST).trim()
+    : (mode === 'MANAGED' ? '127.0.0.1' : '0.0.0.0');
+  (db.ready || Promise.resolve()).then(() => app.listen(PORT, bindHost, () => {
+    const displayHost = bindHost === '0.0.0.0' ? 'localhost' : bindHost;
+    console.log(`Edge Node Manager & Web Panel Backend ejecutándose en http://${displayHost}:${PORT} (Modo: ${mode})`);
+    if (mode === 'MANAGED') {
+      try {
+        const { createAuspexClient } = require('./auspex-client');
+        const client = createAuspexClient({ db, trafficCollector, security, env: process.env });
+        client.start();
+      } catch (e) {
+        console.error('[AUSPEX] No se pudo iniciar cliente WSS:', e.message);
+      }
     }
-  }
-})).catch(() => { console.error("La base de datos no está lista. El servidor no se inició."); process.exitCode = 1; });
+  })).catch(() => { console.error("La base de datos no está lista. El servidor no se inició."); process.exitCode = 1; });
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { app, handleCheckUser };
+}

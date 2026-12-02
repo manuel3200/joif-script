@@ -113,8 +113,14 @@ EOF
         systemctl daemon-reload
     fi
 
+    # Asegurar Environment=NODE_ENV=production en joif.service
+    JOIF_SVC="/etc/systemd/system/joif.service"
+    if [ -f "$JOIF_SVC" ] && grep -q '^\[Service\]' "$JOIF_SVC" && ! grep -qE '^[[:space:]]*Environment=.*NODE_ENV=production([[:space:]]|$)' "$JOIF_SVC"; then
+        sed -i '/^\[Service\][[:space:]]*$/a Environment=NODE_ENV=production' "$JOIF_SVC"
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+
     echo -e " \033[1;33m[*] Reiniciando servicios activos...\033[0m"
-    systemctl restart joif 2>/dev/null || true
     systemctl is-active --quiet joif-proxy && systemctl restart joif-proxy 2>/dev/null || true
     systemctl is-active --quiet joif-limitador && systemctl restart joif-limitador 2>/dev/null || true
     systemctl is-active --quiet badvpn-7300 && systemctl restart badvpn-7300 2>/dev/null || true
@@ -130,6 +136,10 @@ EOF
     echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
     echo -e " \033[1;32m✔ Actualización aplicada correctamente.\033[0m"
     echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
+
+    # Reiniciar joif.service como ÚLTIMA acción (--no-block) para no morir a mitad
+    # cuando se invoca vía TRIGGER_UPDATE desde el cgroup de joif.service.
+    systemctl restart --no-block joif 2>/dev/null || true
 else
     echo -e " \033[1;31m✖ Error al actualizar el repositorio.\033[0m"
     exit 1

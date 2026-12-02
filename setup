@@ -63,15 +63,24 @@ for old_svc in nginx apache2 caddy lighttpd python-proxy epro eproxy wsproxy; do
 done
 pkill -9 -f "PDirect|P3Direct|PPub|PPriv|wsproxy|epro" 2>/dev/null || true
 
-echo -e "\n${blue}[2/6] Verificando Node.js...${plain}"
-if ! command -v node >/dev/null 2>&1; then
-    apt-get install -y -qq nodejs npm >/dev/null 2>&1 || true
-    if ! command -v node >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 10 https://deb.nodesource.com/setup_20.x 2>/dev/null | bash - >/dev/null 2>&1
-        apt-get install -y -qq nodejs >/dev/null 2>&1
-    fi
+echo -e "\n${blue}[2/6] Verificando Node.js (>= 20 LTS)...${plain}"
+NODE_MAJOR=0
+if command -v node >/dev/null 2>&1; then
+    NODE_MAJOR=$(node -v 2>/dev/null | sed 's/^v//' | cut -d. -f1)
+    [[ ! "$NODE_MAJOR" =~ ^[0-9]+$ ]] && NODE_MAJOR=0
+fi
+if ! command -v node >/dev/null 2>&1 || [ "$NODE_MAJOR" -lt 20 ]; then
+    echo -e "  ${yellow}[*] Instalando Node.js 20 LTS desde NodeSource...${plain}"
+    apt-get install -y -qq ca-certificates gnupg >/dev/null 2>&1 || true
+    curl -fsSL --connect-timeout 10 https://deb.nodesource.com/setup_20.x 2>/dev/null | bash - >/dev/null 2>&1
+    apt-get install -y -qq nodejs >/dev/null 2>&1
 fi
 NODE_BIN=$(command -v node 2>/dev/null || echo "/usr/bin/node")
+NODE_MAJOR_AFTER=$("$NODE_BIN" -v 2>/dev/null | sed 's/^v//' | cut -d. -f1)
+if [[ ! "$NODE_MAJOR_AFTER" =~ ^[0-9]+$ ]] || [ "$NODE_MAJOR_AFTER" -lt 20 ]; then
+    echo -e "  ${red}✖ Error: Se requiere Node.js >= 20 LTS (detectado: $("$NODE_BIN" -v 2>/dev/null || echo 'ninguno')).${plain}"
+    exit 1
+fi
 echo -e "  ${green}✔${plain} Node.js listo ($("$NODE_BIN" -v 2>/dev/null || echo 'OK'))"
 
 echo -e "\n${blue}[3/6] Configurando dominio del nodo...${plain}"
@@ -143,6 +152,7 @@ After=network.target
 [Service]
 Type=simple
 User=root
+Environment=NODE_ENV=production
 WorkingDirectory=/root/joif-core
 ExecStart=${NODE_BIN} server.js
 Restart=always

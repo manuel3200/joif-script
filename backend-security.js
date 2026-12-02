@@ -190,8 +190,80 @@ function clearMultiloginLock(username) {
   if (username) multiloginLocks.delete(String(username).toLowerCase());
 }
 
+function isUserMultiloginLocked(user, now = Date.now()) {
+  if (!user) return false;
+  const dbLockUntil = Number(user.multilogin_locked_until_ms) > 0 ? Number(user.multilogin_locked_until_ms) : 0;
+  return isMultiloginLocked(user.username, now) || dbLockUntil > now;
+}
+
+function selectBestMatchingUser(rows, target, derived = null, now = Date.now()) {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  const targetLower = String(target || '').trim().toLowerCase();
+  const derivedLower = derived ? String(derived).trim().toLowerCase() : '';
+
+  const evaluated = rows.map((user) => {
+    const rawExpires = Number(user.expires_at_ms) > 0
+      ? Number(user.expires_at_ms)
+      : (user.expiration_date ? Date.parse(user.expiration_date) : NaN);
+    const hasFiniteExpiry = Number.isFinite(rawExpires);
+    const expiresAtMs = hasFiniteExpiry ? rawExpires : 0;
+    const limitBytes = Number(user.data_limit_bytes) > 0 ? Number(user.data_limit_bytes) : 0;
+    const usedBytes = Number(user.bytes_used) > 0 ? Number(user.bytes_used) : 0;
+    const isLocked = isUserMultiloginLocked(user, now);
+    const quotaExceeded = user.status === 'quota_exhausted' || (limitBytes > 0 && usedBytes >= limitBytes);
+    const isExpired = !hasFiniteExpiry || expiresAtMs <= now;
+    const activeValid = user.status === 'active' && !isExpired && !quotaExceeded && !isLocked;
+    const unameLower = String(user.username || '').toLowerCase();
+    return {
+      user,
+      expiresAtMs,
+      hasFiniteExpiry,
+      limitBytes,
+      usedBytes,
+      isLocked,
+      quotaExceeded,
+      isExpired,
+      activeValid,
+      isExactTargetUsername: Boolean(targetLower) && unameLower === targetLower,
+      isExactDerivedUsername: Boolean(derivedLower) && unameLower === derivedLower,
+      isVipSeat: /^v_/i.test(unameLower),
+      isUnlimited: limitBytes === 0
+    };
+  });
+
+  // 1. Priorizar coincidencia exacta de username con el identificador consultado si está activa
+  const exactActive = evaluated.find((e) => e.isExactTargetUsername && e.activeValid);
+  if (exactActive) return exactActive;
+
+  // 2. Entre todas las filas coincidentes (hwid / derived), elegir la activa de mayor vigencia
+  //    (expires_at_ms descendente, prefiriendo asientos VIP v_* y cuentas sin límite de cuota)
+  const validRows = evaluated.filter((e) => e.activeValid);
+  if (validRows.length > 0) {
+    validRows.sort((a, b) => {
+      if (b.expiresAtMs !== a.expiresAtMs) return b.expiresAtMs - a.expiresAtMs;
+      if (a.isVipSeat !== b.isVipSeat) return b.isVipSeat ? 1 : -1;
+      if (a.isUnlimited !== b.isUnlimited) return b.isUnlimited ? 1 : -1;
+      if (a.isExactDerivedUsername !== b.isExactDerivedUsername) return b.isExactDerivedUsername ? 1 : -1;
+      return 0;
+    });
+    return validRows[0];
+  }
+
+  // 3. Ninguna fila activa y válida: elegir la más representativa para reportar estado en /check o rechazar en proxy
+  const exactAny = evaluated.find((e) => e.isExactTargetUsername);
+  if (exactAny) return exactAny;
+  const lockedAny = evaluated.find((e) => e.isLocked);
+  if (lockedAny) return lockedAny;
+  const quotaAny = evaluated.find((e) => e.quotaExceeded && !e.isExpired);
+  if (quotaAny) return quotaAny;
+  const derivedAny = evaluated.find((e) => e.isExactDerivedUsername);
+  if (derivedAny) return derivedAny;
+  evaluated.sort((a, b) => b.expiresAtMs - a.expiresAtMs);
+  return evaluated[0];
+}
+
 function internalError(res, tag, err) {
-  const code = 'ERR-' + crypto.randomBytes(2).toString('hex').toUpperCase();
+  const code = 'ERR-' + crypto.randomBytes(3).toString('hex').toUpperCase();
   console.error(`[${tag}] ${code}:`, err && err.message ? err.message : err);
   return res.status(500).json({ error: 'Error interno del servidor.', code });
 }
@@ -260,7 +332,13 @@ function verifyPassword(value, saved) {
 function sessionSecret(dir, env = process.env) {
   if (env.SESSION_SECRET) { if (env.SESSION_SECRET.length < 32 || env.SESSION_SECRET === 'default_secret_key') throw Error('SESSION_SECRET debe tener al menos 32 caracteres.'); return env.SESSION_SECRET; }
   const file = path.join(dir, '.session-secret');
-  if (!fs.existsSync(file)) fs.writeFileSync(file, crypto.randomBytes(48).toString('base64url'), { mode: 0o600, flag: 'wx' });
+  if (!fs.existsSync(file)) {
+    try {
+      fs.writeFileSync(file, crypto.randomBytes(48).toString('base64url'), { mode: 0o600, flag: 'wx' });
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') throw err;
+    }
+  }
   return fs.readFileSync(file, 'utf8').trim();
 }
 function run(file, args, input = '') {
@@ -334,37 +412,74 @@ function createTrafficCollector(options = {}) {
   const readIoFn = options.readProcIo || (pid => {
     try { return fs.readFileSync(`/proc/${pid}/io`, 'utf8'); } catch (_) { return ''; }
   });
-  async function sampleDeltas() {
+  let inFlightSample = null;
+  let inFlightFlush = null;
+  let lastFlushAt = 0;
+
+  async function runSampleDeltas() {
     const active = await listFn();
     const seenPids = new Set();
     const deltas = new Map();
     for (const item of active) {
       seenPids.add(item.pid);
-      const current = parseProcIoBytes(readIoFn(item.pid));
-      const prev = lastByPid.get(item.pid) || 0;
+      let ioRaw = '';
+      try {
+        ioRaw = readIoFn(item.pid);
+      } catch (_) {
+        ioRaw = '';
+      }
+      // Si readProcIo falla o devuelve vacío, conservar lastByPid previo para no duplicar tráfico histórico
+      if (typeof ioRaw !== 'string' || !ioRaw.trim()) {
+        continue;
+      }
+      const current = parseProcIoBytes(ioRaw);
+      const hasPrev = lastByPid.has(item.pid);
+      const prev = hasPrev ? lastByPid.get(item.pid) : 0;
       if (current > prev) {
         const diff = current - prev;
         deltas.set(item.user, (deltas.get(item.user) || 0) + diff);
         telemetryDeltas.set(item.user, (telemetryDeltas.get(item.user) || 0) + diff);
       }
-      lastByPid.set(item.pid, current);
+      if (!hasPrev || current >= prev) {
+        lastByPid.set(item.pid, current);
+      }
     }
     for (const pid of lastByPid.keys()) {
       if (!seenPids.has(pid)) lastByPid.delete(pid);
     }
     return deltas;
   }
-  async function flushToDb(database) {
+
+  function sampleDeltas() {
+    if (inFlightSample) return inFlightSample;
+    inFlightSample = runSampleDeltas().finally(() => {
+      inFlightSample = null;
+    });
+    return inFlightSample;
+  }
+
+  async function flushToDb(database, opts = {}) {
     if (!database || typeof database.query !== 'function') return 0;
-    const deltas = await sampleDeltas();
-    let updated = 0;
-    for (const [uname, deltaBytes] of deltas.entries()) {
-      if (deltaBytes > 0) {
-        await database.query('UPDATE users SET bytes_used = COALESCE(bytes_used, 0) + ? WHERE username = ? COLLATE NOCASE', [deltaBytes, uname]);
-        updated++;
-      }
+    const minIntervalMs = Number(opts && opts.minIntervalMs) || 0;
+    if (minIntervalMs > 0 && lastFlushAt > 0 && (Date.now() - lastFlushAt) < minIntervalMs) {
+      return 0;
     }
-    return updated;
+    if (inFlightFlush) return inFlightFlush;
+    inFlightFlush = (async () => {
+      const deltas = await sampleDeltas();
+      let updated = 0;
+      for (const [uname, deltaBytes] of deltas.entries()) {
+        if (deltaBytes > 0) {
+          await database.query('UPDATE users SET bytes_used = COALESCE(bytes_used, 0) + ? WHERE username = ? COLLATE NOCASE', [deltaBytes, uname]);
+          updated++;
+        }
+      }
+      lastFlushAt = Date.now();
+      return updated;
+    })().finally(() => {
+      inFlightFlush = null;
+    });
+    return inFlightFlush;
   }
   function peekTelemetryDeltas() {
     const out = {};
@@ -541,6 +656,7 @@ module.exports = {
   createLinuxMutex, linuxMutex, safeEqualStr,
   proxyIpSecret, signProxyClientIp, verifyProxyClientIp, verifyHmacRequest,
   computeStateHash, computeStateHashV2, parseEtcPasswdVpnUsers, inspectLinuxUsers,
-  setMultiloginLock, isMultiloginLocked, clearMultiloginLock, internalError,
+  setMultiloginLock, isMultiloginLocked, isUserMultiloginLocked, clearMultiloginLock,
+  selectBestMatchingUser, internalError,
   RESERVED_USERS: reserved, BASE_OS_USERS
 };
