@@ -9,6 +9,23 @@ const PROXY_PORT = Number(process.env.PROXY_PORT) || 80;
 const SSH_PORT = Number(process.env.SSH_PORT) || 22;
 const ALLOWED_TARGET_PORTS = new Set([22, 143, 7300, SSH_PORT]);
 
+function resolvePositiveInt(rawValue, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) {
+  if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {
+    return fallback;
+  }
+  const num = Number(rawValue);
+  if (!Number.isFinite(num) || !Number.isInteger(num) || num < min || num > max) {
+    return fallback;
+  }
+  return num;
+}
+
+function resolveHighWaterMark(rawValue, fallback = 32768) {
+  return resolvePositiveInt(rawValue, fallback, 4096, 1048576);
+}
+
+const MAX_PENDING_HANDSHAKES = resolvePositiveInt(process.env.MAX_PENDING_HANDSHAKES, 256, 1, 65535);
+
 function parsePorts(input, fallback = [80]) {
   if (Array.isArray(input)) {
     const clean = [...new Set(input.map(Number).filter((p) => Number.isInteger(p) && p > 0 && p < 65536))];
@@ -124,7 +141,7 @@ function rewriteBufferWithSignedClientIp(buffer, headerEnd, delimiterLength, rem
 
 function createProxyServer(options = {}) {
   let database = options.db;
-  if (!database) {
+  if (options.db === undefined) {
     try {
       database = require('./db');
     } catch {
@@ -133,13 +150,13 @@ function createProxyServer(options = {}) {
   }
   const defaultSshPort = options.sshPort || SSH_PORT;
   const apiPort = options.apiPort || Number(process.env.PORT) || 3000;
-  const v2rayPort = Number(options.v2rayPort ?? process.env.V2RAY_PORT) || 0;
-  const rawV2Path = String(options.v2rayPath || process.env.V2RAY_PATH || '/v2ray').trim();
-  const v2rayPath = rawV2Path.startsWith('/') ? rawV2Path : '/' + rawV2Path;
+  const maxPendingHandshakes = resolvePositiveInt(options.maxPendingHandshakes, MAX_PENDING_HANDSHAKES, 1, 65535);
+  let pendingHandshakes = 0;
   const managedMode = options.managed !== undefined
     ? Boolean(options.managed)
     : security.getOperatingMode() === 'MANAGED';
   let leaseCache = { at: 0, expired: false };
+  let leasePending = null;
   async function checkManagedLeaseExpired() {
     if (!managedMode) return false;
     if (typeof options.isLeaseExpired === 'function') {
@@ -148,15 +165,21 @@ function createProxyServer(options = {}) {
     if (!database || typeof database.getConfig !== 'function') return false;
     const now = Date.now();
     if (now - leaseCache.at < 2000) return leaseCache.expired;
-    try {
-      const flag = (await database.getConfig('auspex_lease_expired', '0')) === '1';
-      const expAt = Number(await database.getConfig('auspex_auth_lease_expires_at', '0'));
-      const expired = flag || (Number.isFinite(expAt) && expAt > 0 && expAt <= now);
-      leaseCache = { at: now, expired };
-      return expired;
-    } catch (_) {
-      return false;
-    }
+    if (leasePending) return leasePending;
+    leasePending = (async () => {
+      try {
+        const flag = (await database.getConfig('auspex_lease_expired', '0')) === '1';
+        const expAt = Number(await database.getConfig('auspex_auth_lease_expires_at', '0'));
+        const expired = flag || (Number.isFinite(expAt) && expAt > 0 && expAt <= now);
+        leaseCache = { at: Date.now(), expired };
+        return expired;
+      } catch (_) {
+        return false;
+      } finally {
+        leasePending = null;
+      }
+    })();
+    return leasePending;
   }
   let ipSignSecret = options.proxyIpSecret || null;
   if (!ipSignSecret) {
@@ -167,7 +190,21 @@ function createProxyServer(options = {}) {
     }
   }
 
-  const server = net.createServer({ allowHalfOpen: true }, (clientSocket) => {
+  const SOCKET_HIGH_WATER_MARK = resolveHighWaterMark(options.highWaterMark ?? process.env.PROXY_HIGH_WATER_MARK, 32768);
+
+  const server = net.createServer({ allowHalfOpen: true, highWaterMark: SOCKET_HIGH_WATER_MARK }, (clientSocket) => {
+    if (pendingHandshakes >= maxPendingHandshakes) {
+      clientSocket.destroy();
+      return;
+    }
+    pendingHandshakes++;
+    let handshakeCounted = true;
+    const releaseHandshakeSlot = () => {
+      if (!handshakeCounted) return;
+      handshakeCounted = false;
+      pendingHandshakes = Math.max(0, pendingHandshakes - 1);
+    };
+
     // 1. Optimización para latencia cero en juegos (Desactivar Nagle)
     clientSocket.setNoDelay(true);
     // 2. Anti-desconexiones en redes móviles (Keepalive cada 15 segundos)
@@ -178,7 +215,10 @@ function createProxyServer(options = {}) {
       clientSocket.destroy();
     }, 10000);
     const clearHandshakeTimer = () => clearTimeout(handshakeTimeout);
-    clientSocket.on('close', clearHandshakeTimer);
+    clientSocket.on('close', () => {
+      clearHandshakeTimer();
+      releaseHandshakeSlot();
+    });
     const onHandshakeEnd = () => clientSocket.destroy();
     clientSocket.on('end', onHandshakeEnd);
 
@@ -236,6 +276,9 @@ function createProxyServer(options = {}) {
 
       // Cabeceras completas recibidas
       clearHandshakeTimer();
+      releaseHandshakeSlot();
+      // Pausar antes de cualquier await para no descartar segmentos TCP que lleguen mientras responde SQLite
+      clientSocket.pause();
       clientSocket.removeListener('data', onData);
       clientSocket.removeListener('end', onHandshakeEnd);
 
@@ -347,41 +390,6 @@ function createProxyServer(options = {}) {
         return;
       }
 
-      // Multiplexado opcional V2Ray / Xray WebSocket por ruta (ej. GET /v2ray HTTP/1.1 -> 127.0.0.1:V2RAY_PORT)
-      if (v2rayPort > 0 && v2rayPort < 65536) {
-        if (reqLine.decodedPath === v2rayPath || reqLine.decodedPath.startsWith(v2rayPath + '/')) {
-          if (clientSocket.destroyed || clientSocket.readableEnded) {
-            clientSocket.destroy();
-            return;
-          }
-          const v2Socket = net.createConnection({ port: v2rayPort, host: '127.0.0.1' }, () => {
-            if (clientSocket.destroyed || clientSocket.readableEnded) {
-              v2Socket.destroy();
-              clientSocket.destroy();
-              return;
-            }
-            v2Socket.setNoDelay(true);
-            v2Socket.setKeepAlive(true, 15000);
-            v2Socket.write(buffer);
-            clientSocket.pipe(v2Socket);
-            v2Socket.pipe(clientSocket);
-          });
-          v2Socket.setTimeout(300000, () => v2Socket.destroy());
-          v2Socket.on('error', () => {
-            try {
-              if (!clientSocket.destroyed) {
-                clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBackend V2Ray local inalcanzable.\r\n');
-              }
-              clientSocket.destroy();
-            } catch (_) {}
-          });
-          clientSocket.on('error', () => { try { v2Socket.destroy(); } catch (_) {} });
-          v2Socket.on('close', () => clientSocket.destroy());
-          clientSocket.on('close', () => v2Socket.destroy());
-          return;
-        }
-      }
-
       // 3. Extraer cabeceras relevantes
       let hwid = null;
       let realHost = null;
@@ -462,7 +470,7 @@ function createProxyServer(options = {}) {
       const targetPort = parseTarget(realHost, defaultSshPort);
 
       // 6. Conexión rápida a SSH / Dropbear local (sin timeout corto para preservar túneles SSH en reposo)
-      const sshSocket = net.createConnection({ port: targetPort, host: '127.0.0.1' }, () => {
+      const sshSocket = net.createConnection({ port: targetPort, host: '127.0.0.1', highWaterMark: SOCKET_HIGH_WATER_MARK }, () => {
         if (clientSocket.destroyed || clientSocket.readableEnded) {
           sshSocket.destroy();
           clientSocket.destroy();
@@ -502,8 +510,6 @@ function parseCliArgs() {
   const args = process.argv.slice(2);
   let proxyPorts = parsePorts(process.env.PROXY_PORTS || process.env.PROXY_PORT, [80]);
   let sshPort = Number(process.env.SSH_PORT) || 22;
-  let v2rayPort = Number(process.env.V2RAY_PORT) || 0;
-  let v2rayPath = process.env.V2RAY_PATH || '/v2ray';
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -512,39 +518,31 @@ function parseCliArgs() {
     } else if (arg === '-s' || arg === '--ssh' || arg === '--target') {
       const val = Number(args[++i]);
       if (val > 0 && val < 65536) sshPort = val;
-    } else if (arg === '--v2ray-port') {
-      const val = Number(args[++i]);
-      if (val >= 0 && val < 65536) v2rayPort = val;
-    } else if (arg === '--v2ray-path') {
-      if (args[i + 1]) v2rayPath = args[++i];
     } else if (/^\d+(?:,\d+)*$/.test(arg)) {
       proxyPorts = parsePorts(arg, proxyPorts);
     }
   }
-  return { proxyPort: proxyPorts[0], proxyPorts, sshPort, v2rayPort, v2rayPath };
+  return { proxyPort: proxyPorts[0], proxyPorts, sshPort };
 }
 
 if (require.main === module) {
-  const { proxyPorts, sshPort, v2rayPort, v2rayPath } = parseCliArgs();
+  const { proxyPorts, sshPort } = parseCliArgs();
   const mode = security.getOperatingMode();
   const servers = [];
 
   for (const port of proxyPorts) {
-    const server = createProxyServer({ proxyPort: port, sshPort, v2rayPort, v2rayPath });
+    const server = createProxyServer({ proxyPort: port, sshPort });
     server.on('error', (err) => {
       console.error(`❌ [PROXY-NODE] Error en el servidor proxy (Puerto ${port}):`, err.message);
       process.exit(1);
     });
-    server.listen(port, '0.0.0.0', () => {
+    server.listen({ port, host: '0.0.0.0', backlog: 1024 }, () => {
       console.log(`🚀 [PROXY-NODE] WebSocket Proxy activo en 0.0.0.0:${port} (Modo: ${mode})`);
     });
     servers.push(server);
   }
 
   console.log(`➡️ [PROXY-NODE] SSH -> 127.0.0.1:${sshPort} | Puertos: ${proxyPorts.join(', ')} | Rutas admin puerto 80: ${mode === 'MANAGED' ? 'BLOQUEADAS' : '/panel habilitado'}`);
-  if (v2rayPort > 0) {
-    console.log(`➡️ [PROXY-NODE] Multiplexado V2Ray/Xray activo: ${v2rayPath} -> 127.0.0.1:${v2rayPort}`);
-  }
 
   const shutdown = () => {
     let remaining = servers.length;
@@ -560,4 +558,4 @@ if (require.main === module) {
   process.on('SIGTERM', shutdown);
 }
 
-module.exports = { createProxyServer, parseTarget, parsePorts, parseAndValidateRequestLine, rewriteBufferWithSignedClientIp, RESPONSE_101 };
+module.exports = { createProxyServer, parseTarget, parsePorts, parseAndValidateRequestLine, rewriteBufferWithSignedClientIp, resolveHighWaterMark, RESPONSE_101 };

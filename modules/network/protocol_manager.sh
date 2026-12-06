@@ -69,39 +69,30 @@ liberar_puerto_80() {
 
 get_env_val() {
     local key="$1" def="$2"
+    local env_file="${JOIF_ENV:-/root/joif-core/.env}"
     local val
-    val=$(grep -m1 "^${key}=" /root/joif-core/.env 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
+    val=$(grep -m1 "^${key}=" "$env_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
     echo "${val:-$def}"
 }
 
 set_env_val() {
     local key="$1" val="$2"
-    touch /root/joif-core/.env
-    if grep -q "^${key}=" /root/joif-core/.env 2>/dev/null; then
-        sed -i "s|^${key}=.*|${key}=${val}|" /root/joif-core/.env
-    else
-        echo "${key}=${val}" >> /root/joif-core/.env
-    fi
-    chmod 600 /root/joif-core/.env 2>/dev/null || true
+    local env_file="${JOIF_ENV:-/root/joif-core/.env}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    val="${val//$'\r'/}"
+    val="${val//$'\n'/}"
+    touch "$env_file"
+    sed -i "/^${key}=/d" "$env_file"
+    printf '%s=%s\n' "$key" "$val" >> "$env_file"
+    chmod 600 "$env_file" 2>/dev/null || true
 }
 
 aplicar_ws_proxy() {
     local ports_csv="$1"
-    local v2_port="$2"
-    local v2_path="$3"
     local node_bin
     node_bin=$(command -v node 2>/dev/null || echo "/usr/bin/node")
 
     local exec_cmd="${node_bin} /root/joif-core/proxy.js --ports ${ports_csv} --target 22"
-    local v2path_re='^/[A-Za-z0-9._/-]{1,64}$'
-    if [ -n "$v2_port" ] && [ "$v2_port" != "0" ]; then
-        v2_path="${v2_path:-/v2ray}"
-        if [[ ! "$v2_path" =~ $v2path_re ]]; then
-            echo -e " ${red}✖ Ruta WebSocket V2Ray inválida ('${v2_path}'). Operación cancelada.${plain}"
-            return 1
-        fi
-        exec_cmd+=" --v2ray-port ${v2_port} --v2ray-path ${v2_path}"
-    fi
 
     liberar_puerto_80
 
@@ -138,26 +129,25 @@ EOF
 
 gestionar_ws_proxy() {
     while true; do
-        local cur_ports cur_v2p cur_v2path st_badge
+        local cur_ports cur_hwm cur_hwm_kb st_badge
         cur_ports=$(get_env_val "PROXY_PORTS" "80")
-        cur_v2p=$(get_env_val "V2RAY_PORT" "0")
-        cur_v2path=$(get_env_val "V2RAY_PATH" "/v2ray")
+        cur_hwm=$(get_env_val "PROXY_HIGH_WATER_MARK" "32768")
+        if [[ ! "$cur_hwm" =~ ^[0-9]+$ ]] || [ "$cur_hwm" -lt 4096 ] || [ "$cur_hwm" -gt 1048576 ]; then
+            cur_hwm="32768"
+        fi
+        cur_hwm_kb=$(( cur_hwm / 1024 ))
         st_badge="${red}INACTIVO${plain}"
         systemctl is-active --quiet joif-proxy 2>/dev/null && st_badge="${green}ACTIVO${plain}"
 
         ui_title "PROXY WEBSOCKET MULTI-PUERTO + PANEL /panel"
         echo -e "  ${white}Estado        :${plain} ${st_badge}"
         echo -e "  ${white}Puertos TCP   :${plain} ${cyan}${cur_ports}${plain} ${gray}(por defecto: 80)${plain}"
+        echo -e "  ${white}Buffer HWM    :${plain} ${cyan}${cur_hwm} bytes (${cur_hwm_kb} KiB)${plain}"
         echo -e "  ${white}Panel en :80  :${plain} ${cyan}http://$(get_cached_public_ip)/panel/${plain}"
-        if [ "$cur_v2p" != "0" ] && [ -n "$cur_v2p" ]; then
-            echo -e "  ${white}Desvío V2Ray  :${plain} ${green}${cur_v2path} -> 127.0.0.1:${cur_v2p}${plain}"
-        else
-            echo -e "  ${white}Desvío V2Ray  :${plain} ${gray}Desactivado (opcional)${plain}"
-        fi
         ui_subline
         echo -e "  ${green}[1]${plain} Instalar / Reiniciar WS-Proxy (puertos actuales)"
         echo -e "  ${green}[2]${plain} Configurar puertos extra (ej. 80,8080,8880,2052)"
-        echo -e "  ${green}[3]${plain} Configurar desvío V2Ray/Xray en el mismo puerto 80"
+        echo -e "  ${green}[3]${plain} Ajustar Buffer Proxy (PROXY_HIGH_WATER_MARK: 16K / 32K / 64K)"
         echo -e "  ${red}[4]${plain} Detener servicio y liberar puertos"
         echo -e "  ${white}[0]${plain} Volver"
         ui_line
@@ -165,7 +155,7 @@ gestionar_ws_proxy() {
 
         case "$ws_act" in
             1)
-                aplicar_ws_proxy "$cur_ports" "$cur_v2p" "$cur_v2path"
+                aplicar_ws_proxy "$cur_ports"
                 sleep 1
                 if systemctl is-active --quiet joif-proxy 2>/dev/null; then
                     echo -e "\n  ${green}✔ WS-Proxy activo en puertos: ${cur_ports}${plain}"
@@ -185,35 +175,41 @@ gestionar_ws_proxy() {
                     echo -e "  ${red}✖ Lista de puertos inválida.${plain}"; pause; continue
                 fi
                 set_env_val "PROXY_PORTS" "$new_ports"
-                aplicar_ws_proxy "$new_ports" "$cur_v2p" "$cur_v2path"
+                aplicar_ws_proxy "$new_ports"
                 sleep 1
                 echo -e "\n  ${green}✔ Puertos actualizados y activos: ${new_ports}${plain}"
                 pause
                 ;;
             3)
-                echo -e "\n  ${gray}Permite compartir el puerto 80 entre SSH-WS y V2Ray/Xray WebSocket.${plain}"
-                echo -e "  ${gray}Ingresa 0 en el puerto local para desactivar el desvío.${plain}"
-                read -r -p "$(echo -e "  ${green}► Puerto interno V2Ray/Xray [${cur_v2p}]: ${plain}")" new_v2p
-                new_v2p="${new_v2p:-$cur_v2p}"
-                if [[ ! "$new_v2p" =~ ^[0-9]+$ ]] || [ "$new_v2p" -gt 65535 ]; then
-                    echo -e "  ${red}✖ Puerto inválido.${plain}"; pause; continue
+                echo -e "\n  ${white}Ajustar PROXY_HIGH_WATER_MARK (actual: ${cur_hwm} bytes / ${cur_hwm_kb} KiB)${plain}"
+                echo -e "  ${green}[1]${plain} 16 KiB (16384) — mínimo consumo RAM (ideal >150 usuarios)"
+                echo -e "  ${green}[2]${plain} 32 KiB (32768) — equilibrado (recomendado)"
+                echo -e "  ${green}[3]${plain} 64 KiB (65536) — máximo throughput (ideal <100 usuarios)"
+                echo -e "  ${green}[4]${plain} Personalizado (en bytes, entre 4096 y 262144)"
+                read -r -p "$(echo -e "  ${green}► Elige opción [2]: ${plain}")" hwm_opt
+                local new_hwm=""
+                case "${hwm_opt:-2}" in
+                    1) new_hwm="16384" ;;
+                    2) new_hwm="32768" ;;
+                    3) new_hwm="65536" ;;
+                    4)
+                        read -r -p "$(echo -e "  ${green}► Valor en bytes (4096-262144): ${plain}")" new_hwm
+                        ;;
+                    *)
+                        echo -e "  ${red}✖ Opción inválida.${plain}"; pause; continue
+                        ;;
+                esac
+                if [[ ! "$new_hwm" =~ ^[0-9]+$ ]] || [ "$new_hwm" -lt 4096 ] || [ "$new_hwm" -gt 262144 ]; then
+                    echo -e "  ${red}✖ Valor inválido (debe ser entre 4096 y 262144 bytes).${plain}"; pause; continue
                 fi
-                if [ "$new_v2p" -gt 0 ]; then
-                    read -r -p "$(echo -e "  ${green}► Ruta WebSocket [${cur_v2path}]: ${plain}")" new_v2path
-                    new_v2path="${new_v2path:-$cur_v2path}"
-                    [[ "$new_v2path" != /* ]] && new_v2path="/${new_v2path}"
-                    local v2path_re='^/[A-Za-z0-9._/-]{1,64}$'
-                    if [[ ! "$new_v2path" =~ $v2path_re ]]; then
-                        echo -e "  ${red}✖ Ruta WebSocket inválida (permitido: ^/[A-Za-z0-9._/-]{1,64}\$).${plain}"
-                        pause; continue
-                    fi
-                    set_env_val "V2RAY_PATH" "$new_v2path"
+                set_env_val "PROXY_HIGH_WATER_MARK" "$new_hwm"
+                systemctl restart joif-proxy 2>/dev/null || true
+                sleep 1
+                if systemctl is-active --quiet joif-proxy 2>/dev/null; then
+                    echo -e "\n  ${green}✔ PROXY_HIGH_WATER_MARK actualizado a ${new_hwm} bytes ($((new_hwm / 1024)) KiB) y joif-proxy reiniciado.${plain}"
                 else
-                    new_v2path="$cur_v2path"
+                    echo -e "\n  ${red}✖ Error al reiniciar joif-proxy.${plain}"
                 fi
-                set_env_val "V2RAY_PORT" "$new_v2p"
-                aplicar_ws_proxy "$cur_ports" "$new_v2p" "$new_v2path"
-                echo -e "\n  ${green}✔ Configuración de multiplexado guardada.${plain}"
                 pause
                 ;;
             4)
@@ -297,13 +293,10 @@ EOF
     systemctl daemon-reload
     systemctl enable badvpn-7300 badvpn-7200 >/dev/null 2>&1
     systemctl restart badvpn-7300 badvpn-7200
-    ensure_firewall_port 7300 "udp"
-    ensure_firewall_port 7200 "udp"
-    persist_firewall
 
     sleep 1
     if systemctl is-active --quiet badvpn-7300 && systemctl is-active --quiet badvpn-7200; then
-        echo -e "\n  ${green}✔ BadVPN activo en 7300 y 7200 (500 conn/cliente, sndbuf 64KB).${plain}"
+        echo -e "\n  ${green}✔ BadVPN activo en 127.0.0.1:7300 y 127.0.0.1:7200 (500 conn/cliente, sndbuf 64KB).${plain}"
     else
         echo -e "\n  ${red}✖ Error al iniciar BadVPN.${plain}"
     fi
@@ -362,6 +355,13 @@ EOF
     pause
 }
 
+is_joif_firewall_active() {
+    (iptables -C OUTPUT -j JOIF_FW_TORRENT \
+        || iptables -C OUTPUT -j JOIF_FW_SPAM \
+        || iptables -C OUTPUT -j JOIF_FW_SSRF \
+        || iptables -C OUTPUT -j JOIF_FW_CUSTOM) >/dev/null 2>&1
+}
+
 mostrar_estado_protocolos() {
     ui_title "ESTADO DE PROTOCOLOS Y SERVICIOS EN VIVO"
     print_row() {
@@ -382,7 +382,7 @@ mostrar_estado_protocolos() {
     systemctl is-active --quiet stunnel4 2>/dev/null && s_ssl=1
     (systemctl is-active --quiet badvpn-7300 || pgrep -x badvpn-udpgw >/dev/null) 2>/dev/null && s_bad=1
     systemctl is-active --quiet joif-limitador 2>/dev/null && s_lim=1
-    (iptables -C OUTPUT -j JOIF_FW_TORRENT || iptables -C OUTPUT -j JOIF_FW_SPAM || iptables -C OUTPUT -j JOIF_FW_CUSTOM) >/dev/null 2>&1 && s_fw=1
+    is_joif_firewall_active && s_fw=1
     sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null | grep -qx 'bbr' && s_bbr=1
     iptables -t nat -C OUTPUT -j JOIF_SMARTDNS_OUT >/dev/null 2>&1 && s_sdns=1
 
@@ -403,7 +403,7 @@ menu_protocolos() {
     while true; do
         draw_header
         fw_badge="${red}[OFF]${plain}"
-        if (iptables -C OUTPUT -j JOIF_FW_TORRENT || iptables -C OUTPUT -j JOIF_FW_SPAM || iptables -C OUTPUT -j JOIF_FW_CUSTOM) >/dev/null 2>&1; then
+        if is_joif_firewall_active; then
             fw_badge="${green}[ON]${plain}"
         fi
         ws_ports_lbl=$(get_env_val "PROXY_PORTS" "80")

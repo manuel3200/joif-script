@@ -183,3 +183,157 @@ test('joif.decrypt rejects malformed or non-string payloads with Error("Cifrado 
     );
   }
 });
+
+test('Bug 3 & 4 port: network_tuning.sh, swap_manager.sh and protocol_manager.sh enforce LF, AES-128-GCM priority, RAM-aware sysctl, 1GB Swap and PROXY_HIGH_WATER_MARK without V2Ray', () => {
+  const readScript = (...parts) => fs.readFileSync(path.join(__dirname, ...parts), 'utf8');
+  const tuningScript = readScript('modules', 'system', 'network_tuning.sh');
+  const swapScript = readScript('modules', 'system', 'swap_manager.sh');
+  const protocolScript = readScript('modules', 'network', 'protocol_manager.sh');
+
+  for (const [name, content] of [
+    ['network_tuning.sh', tuningScript],
+    ['swap_manager.sh', swapScript],
+    ['protocol_manager.sh', protocolScript]
+  ]) {
+    assert.equal(content.includes('\r\n'), false, `${name} debe mantener saltos de línea LF`);
+  }
+
+  // OpenSSH: aes128-gcm@openssh.com primero y LoginGraceTime 20
+  const cipherLine = tuningScript.match(/CIPHERS_LIST=\$\(filter_ssh_algos cipher "([^"]+)"\)/);
+  assert.ok(cipherLine && cipherLine[1].startsWith('aes128-gcm@openssh.com,'));
+  assert.match(tuningScript, /^LoginGraceTime 20$/m);
+  assert.ok(tuningScript.includes('/etc/modules-load.d/joif-bbr.conf'));
+  assert.ok(tuningScript.includes('TOTAL_RAM_MB') && tuningScript.includes('1048576') && tuningScript.includes('net.ipv4.tcp_notsent_lowat = 32768'));
+
+  // swap_manager.sh: opción 1 GB y --auto
+  assert.ok(swapScript.includes('crear_y_activar_swap 1') && swapScript.includes('asegurar_swap_auto') && swapScript.includes('--auto'));
+
+  // protocol_manager.sh: sin flags V2Ray y con ajuste PROXY_HIGH_WATER_MARK
+  assert.equal(/v2ray|--v2ray/i.test(protocolScript), false);
+  assert.ok(protocolScript.includes('PROXY_HIGH_WATER_MARK'));
+});
+
+test('Audit batch: shell scripts enforce LF, managed mode guards, fail-closed update.sh, safe .env writes, no exposed 7300/7200 and clean temp/uninstall', () => {
+  const readScript = (...parts) => fs.readFileSync(path.join(__dirname, ...parts), 'utf8');
+  const setupScript = readScript('setup');
+  const updateScript = readScript('update.sh');
+  const utilsScript = readScript('core', 'utils.sh');
+  const userMgrScript = readScript('modules', 'users', 'user_manager.sh');
+  const autolinkScript = readScript('modules', 'tools', 'autolink.sh');
+  const backupScript = readScript('modules', 'tools', 'backup_manager.sh');
+  const telegramScript = readScript('modules', 'tools', 'telegram_manager.sh');
+  const protocolScript = readScript('modules', 'network', 'protocol_manager.sh');
+  const cleanerScript = readScript('modules', 'system', 'cleaner.sh');
+  const uninstallScript = readScript('modules', 'system', 'uninstall.sh');
+
+  for (const [name, content] of [
+    ['setup', setupScript],
+    ['update.sh', updateScript],
+    ['core/utils.sh', utilsScript],
+    ['modules/users/user_manager.sh', userMgrScript],
+    ['modules/tools/autolink.sh', autolinkScript],
+    ['modules/tools/backup_manager.sh', backupScript],
+    ['modules/tools/telegram_manager.sh', telegramScript],
+    ['modules/network/protocol_manager.sh', protocolScript],
+    ['modules/system/cleaner.sh', cleanerScript],
+    ['modules/system/uninstall.sh', uninstallScript]
+  ]) {
+    assert.equal(content.includes('\r\n'), false, `${name} debe mantener saltos de línea LF`);
+  }
+
+  // A-04: update.sh sin respaldo zip externo y con reintento fail-closed
+  assert.equal(updateScript.includes('repo.juanconnect.online'), false);
+  assert.equal(updateScript.includes('joif-repo.zip'), false);
+  assert.match(updateScript, /for\s+attempt\s+in\s+1\s+2\s+3/);
+  assert.match(updateScript, /sleep\s+2/);
+  assert.ok(updateScript.includes('git fetch origin main') && updateScript.includes('git reset --hard origin/main'));
+  assert.match(updateScript, /exit\s+1/);
+
+  // A-02 + M-02 (utils.sh): is_managed_mode e ip6tables fallback en ensure_firewall_port
+  assert.match(utilsScript, /is_managed_mode\(\)/);
+  assert.ok(utilsScript.includes('OPERATING_MODE') && utilsScript.includes('AUSPEX_SYNC_URL') && utilsScript.includes('AUSPEX_NODE_TOKEN'));
+  assert.match(utilsScript, /ip6tables -L INPUT -n/);
+  assert.match(utilsScript, /ip6tables -I INPUT 1 -p "\$proto" --dport "\$port" -j ACCEPT/);
+
+  // A-01, A-02, M-01, M-04, M-05, M-06 (user_manager.sh)
+  assert.equal(userMgrScript.includes('JOIF_API_CODE'), false);
+  assert.equal(userMgrScript.includes('JOIF_API_BODY'), false);
+  assert.ok(userMgrScript.includes('API_HTTP_CODE') && userMgrScript.includes('API_BODY'));
+  assert.match(userMgrScript, /eliminar_usuario[\s\S]*joif_api_call "DELETE" "\/api\/users"[\s\S]*\[ "\$API_HTTP_CODE" = "200" \]/);
+  assert.match(userMgrScript, /\.session-secret[\s\S]*systemctl is-active --quiet joif-proxy && systemctl restart joif-proxy/);
+  assert.match(userMgrScript, /Environment=NODE_ENV=production/);
+  assert.match(userMgrScript, /if is_managed_mode; then[\s\S]*close_external_api_port[\s\S]*else[\s\S]*ensure_firewall_port "\$port_input" "tcp"/);
+  for (const fn of [
+    'crear_usuario',
+    'editar_renovar_usuario',
+    'bloquear_desbloquear_usuario',
+    'eliminar_usuario',
+    'purgar_demos_vencidas'
+  ]) {
+    const fnStart = userMgrScript.indexOf(`${fn}() {`);
+    assert.ok(fnStart >= 0, `falta función ${fn}`);
+    const head = userMgrScript.slice(fnStart, fnStart + 200);
+    assert.match(head, /if is_managed_mode; then/, `${fn} debe validar is_managed_mode al inicio`);
+  }
+  assert.ok(userMgrScript.includes('panel.joif.net'));
+  assert.match(userMgrScript, /\[\[\s*!\s*"\$u_days"\s*=~\s*\^\[1-9\]\[0-9\]\*\$\s*\]\]/);
+  assert.match(userMgrScript, /\[\[\s*!\s*"\$u_lim"\s*=~\s*\^\[1-9\]\[0-9\]\*\$\s*\]\]/);
+  assert.ok(userMgrScript.includes('.user.username // .username // empty'));
+  assert.ok(userMgrScript.includes('quota_exhausted') && userMgrScript.includes('CUOTA') && userMgrScript.includes('[CUOTA]'));
+
+  // A-02 (autolink.sh & backup_manager.sh)
+  const execAuto = autolinkScript.slice(autolinkScript.indexOf('ejecutar_autolink()'), autolinkScript.indexOf('configurar_auspex_sync()'));
+  assert.match(execAuto, /if is_managed_mode; then[\s\S]*close_external_api_port[\s\S]*else[\s\S]*ensure_firewall_port "\$api_port" "tcp"/);
+  const auspexSync = autolinkScript.slice(autolinkScript.indexOf('configurar_auspex_sync()'), autolinkScript.indexOf('menu_vinculacion()'));
+  const tgRestarts = auspexSync.match(/systemctl is-active --quiet joif-telegram && systemctl restart joif-telegram/g) || [];
+  assert.equal(tgRestarts.length, 2, 'configurar_auspex_sync debe reiniciar joif-telegram en opciones 1 y 2');
+  assert.match(backupScript, /restaurar_backup\(\)\s*\{\s*if is_managed_mode; then/);
+
+  // M-02: puertos 7300/7200 NO expuestos externamente en INPUT
+  for (const [name, content] of [
+    ['setup', setupScript],
+    ['protocol_manager.sh', protocolScript],
+    ['autolink.sh', autolinkScript]
+  ]) {
+    assert.equal(/ensure_firewall_port\s+7[23]00/.test(content), false, `${name} no debe abrir 7300/7200 en firewall`);
+    assert.equal(/for\s+p\s+in[^\n]*7300/.test(content), false, `${name} no debe iterar 7300 en firewall`);
+  }
+
+  // M-04 & M-06: escritura segura de .env en telegram_manager.sh y protocol_manager.sh, y JOIF_FW_SSRF
+  for (const [name, content] of [
+    ['telegram_manager.sh', telegramScript],
+    ['protocol_manager.sh', protocolScript]
+  ]) {
+    assert.equal(/sed -i "s\|\^\$\{key\}=/.test(content), false, `${name} no debe usar sed s|...| sobre .env`);
+    assert.ok(content.includes("printf '%s=%s\\n' \"$key\" \"$val\""), `${name} debe usar printf '%s=%s\\n'`);
+  }
+  assert.ok(protocolScript.includes('JOIF_FW_SSRF'));
+
+  // B-01 & B-02: cleaner.sh y uninstall.sh
+  assert.equal(cleanerScript.includes('/tmp/limitador.tmp'), false);
+  assert.ok(cleanerScript.includes('/var/log/joif-limitador.log.tmp'));
+  assert.ok(uninstallScript.includes('/etc/modules-load.d/joif-bbr.conf'));
+  assert.ok(uninstallScript.includes('/var/log/joif-limitador.log'));
+  assert.ok(uninstallScript.includes('/root/.JOIF_domain'));
+  assert.ok(uninstallScript.includes('groupdel joif_tunnels 2>/dev/null || true'));
+  assert.equal(uninstallScript.includes('01-password-auth.conf'), false, 'uninstall.sh debe preservar 01-password-auth.conf');
+});
+
+test('M-05: validateUserPatch accepts 64-char hex HWID and derives nativeUsername without throwing', () => {
+  const existing = { expiration_date: '2099-01-01T00:00:00.000Z' };
+  const hex64 = 'a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00';
+  assert.equal(hex64.length, 64);
+
+  const patchLong = security.validateUserPatch({ hwid: `  ${hex64}  ` }, existing);
+  assert.equal(patchLong.hwid, hex64);
+  assert.equal(patchLong.nativeUsername, security.deriveHwidUsername(hex64));
+  assert.match(patchLong.nativeUsername, /^h_[0-9a-f]{24}$/);
+
+  const shortHwid = 'device_hwid_123';
+  const patchShort = security.validateUserPatch({ hwid: shortHwid }, existing);
+  assert.equal(patchShort.hwid, shortHwid);
+  assert.equal(patchShort.nativeUsername, shortHwid);
+
+  assert.throws(() => security.validateUserPatch({ hwid: 'bad hwid!' }, existing));
+  assert.throws(() => security.validateUserPatch({ hwid: 'x'.repeat(129) }, existing));
+});

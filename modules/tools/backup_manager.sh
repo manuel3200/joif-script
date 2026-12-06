@@ -11,6 +11,51 @@ DB_FILE="/root/joif-core/database.sqlite"
 BACKUP_DIR="/root/joif-backups"
 mkdir -p "$BACKUP_DIR"
 
+restaurar_backup() {
+    if is_managed_mode; then
+        echo -e "\n  ${yellow}⚠ Restauración bloqueada: el nodo está en modo MANAGED (Auspex Sync).${plain}"
+        echo -e "  ${gray}Las cuentas se administran desde panel.joif.net / Auspex; restaurar SQLite local causaría desincronización.${plain}"
+        pause
+        return 1
+    fi
+
+    mapfile -t files < <(ls -1t "${BACKUP_DIR}"/*.sqlite 2>/dev/null)
+    if [ "${#files[@]}" -eq 0 ]; then
+        echo -e "\n  ${yellow}No hay respaldos en ${BACKUP_DIR}.${plain}"
+        pause
+        return 1
+    fi
+    echo ""
+    idx=1
+    for f in "${files[@]}"; do
+        echo -e "  ${green}[${idx}]${plain} $(basename "$f") ${gray}($(du -h "$f" | cut -f1))${plain}"
+        ((idx++))
+    done
+    echo ""
+    read -r -p "$(echo -e "${white}Número del archivo a restaurar (0 cancelar): ${plain}")" sel_idx
+    if [[ "$sel_idx" =~ ^[0-9]+$ ]] && (( sel_idx >= 1 && sel_idx <= ${#files[@]} )); then
+        TARGET_FILE="${files[$((sel_idx - 1))]}"
+        read -r -p "$(echo -e "${yellow}¿Confirmas sobrescribir la base de datos actual? [s/N]: ${plain}")" confirm_r
+        if [[ "$confirm_r" =~ ^[SsYy]$ ]]; then
+            was_proxy=0
+            was_limitador=0
+            systemctl is-active --quiet joif-proxy 2>/dev/null && was_proxy=1
+            systemctl is-active --quiet joif-limitador 2>/dev/null && was_limitador=1
+            systemctl stop joif joif-proxy joif-limitador 2>/dev/null || true
+            rm -f "${DB_FILE}-wal" "${DB_FILE}-shm"
+            cp -f "$TARGET_FILE" "$DB_FILE"
+            chmod 600 "$DB_FILE"
+            systemctl restart joif 2>/dev/null || true
+            [ "$was_proxy" -eq 1 ] && systemctl restart joif-proxy 2>/dev/null || true
+            [ "$was_limitador" -eq 1 ] && systemctl restart joif-limitador 2>/dev/null || true
+            echo -e "\n  ${green}✔ Base de datos restaurada con éxito.${plain}"
+        else
+            echo -e "\n  ${yellow}Operación cancelada.${plain}"
+        fi
+    fi
+    pause
+}
+
 while true; do
     draw_header
     echo -e "  ${yellow}BACKUP Y RESTAURACIÓN DE CUENTAS (SQLITE WAL-SAFE)${plain}"
@@ -42,40 +87,7 @@ while true; do
             pause
             ;;
         2)
-            mapfile -t files < <(ls -1t "${BACKUP_DIR}"/*.sqlite 2>/dev/null)
-            if [ "${#files[@]}" -eq 0 ]; then
-                echo -e "\n  ${yellow}No hay respaldos en ${BACKUP_DIR}.${plain}"
-                pause; continue
-            fi
-            echo ""
-            idx=1
-            for f in "${files[@]}"; do
-                echo -e "  ${green}[${idx}]${plain} $(basename "$f") ${gray}($(du -h "$f" | cut -f1))${plain}"
-                ((idx++))
-            done
-            echo ""
-            read -r -p "$(echo -e "${white}Número del archivo a restaurar (0 cancelar): ${plain}")" sel_idx
-            if [[ "$sel_idx" =~ ^[0-9]+$ ]] && (( sel_idx >= 1 && sel_idx <= ${#files[@]} )); then
-                TARGET_FILE="${files[$((sel_idx - 1))]}"
-                read -r -p "$(echo -e "${yellow}¿Confirmas sobrescribir la base de datos actual? [s/N]: ${plain}")" confirm_r
-                if [[ "$confirm_r" =~ ^[SsYy]$ ]]; then
-                    was_proxy=0
-                    was_limitador=0
-                    systemctl is-active --quiet joif-proxy 2>/dev/null && was_proxy=1
-                    systemctl is-active --quiet joif-limitador 2>/dev/null && was_limitador=1
-                    systemctl stop joif joif-proxy joif-limitador 2>/dev/null || true
-                    rm -f "${DB_FILE}-wal" "${DB_FILE}-shm"
-                    cp -f "$TARGET_FILE" "$DB_FILE"
-                    chmod 600 "$DB_FILE"
-                    systemctl restart joif 2>/dev/null || true
-                    [ "$was_proxy" -eq 1 ] && systemctl restart joif-proxy 2>/dev/null || true
-                    [ "$was_limitador" -eq 1 ] && systemctl restart joif-limitador 2>/dev/null || true
-                    echo -e "\n  ${green}✔ Base de datos restaurada con éxito.${plain}"
-                else
-                    echo -e "\n  ${yellow}Operación cancelada.${plain}"
-                fi
-            fi
-            pause
+            restaurar_backup
             ;;
         3)
             echo -e "\n  ${yellow}Respaldos guardados:${plain}"

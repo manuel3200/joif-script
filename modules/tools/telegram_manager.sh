@@ -7,17 +7,17 @@ SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURC
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 source "${SCRIPT_DIR}/../../core/utils.sh" 2>/dev/null || source /root/joif-core/core/utils.sh 2>/dev/null
 
-ENV_FILE="/root/joif-core/.env"
+ENV_FILE="${JOIF_ENV:-/root/joif-core/.env}"
 TG_SVC="/etc/systemd/system/joif-telegram.service"
 
 set_env_tg() {
     local key="$1" val="$2"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    val="${val//$'\r'/}"
+    val="${val//$'\n'/}"
     touch "$ENV_FILE"
-    if grep -q "^${key}=" "$ENV_FILE" 2>/dev/null; then
-        sed -i "s|^${key}=.*|${key}=${val}|" "$ENV_FILE"
-    else
-        echo "${key}=${val}" >> "$ENV_FILE"
-    fi
+    sed -i "/^${key}=/d" "$ENV_FILE"
+    printf '%s=%s\n' "$key" "$val" >> "$ENV_FILE"
     chmod 600 "$ENV_FILE" 2>/dev/null || true
 }
 

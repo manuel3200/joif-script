@@ -11,23 +11,24 @@ echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━�
 SUCCESS=0
 if [ -d "/root/joif-core/.git" ]; then
     cd /root/joif-core || exit 1
-    if git fetch origin main >/dev/null 2>&1 && git reset --hard origin/main >/dev/null 2>&1; then
-        SUCCESS=1
-    fi
+    for attempt in 1 2 3; do
+        if git fetch origin main >/dev/null 2>&1 && git reset --hard origin/main >/dev/null 2>&1; then
+            SUCCESS=1
+            break
+        fi
+        if [ "$attempt" -lt 3 ]; then
+            echo -e " \033[1;33m[*] Reintentando actualización Git (${attempt}/3)...\033[0m"
+            sleep 2
+        fi
+    done
+else
+    echo -e " \033[1;31m✖ No se encontró un repositorio Git válido en /root/joif-core.\033[0m"
+    exit 1
 fi
 
 if [ "$SUCCESS" != "1" ]; then
-    echo -e " \033[1;33m[*] Descargando paquete de respaldo...\033[0m"
-    tmp_zip=$(mktemp /tmp/joif-core-XXXXXX.zip)
-    if [ -n "$tmp_zip" ]; then
-        if wget -qO "$tmp_zip" "https://repo.juanconnect.online/joif-repo.zip?t=$(date +%s)" \
-            && [ -s "$tmp_zip" ] \
-            && unzip -tq "$tmp_zip" >/dev/null 2>&1 \
-            && unzip -qo "$tmp_zip" -d /root/joif-core >/dev/null 2>&1; then
-            SUCCESS=1
-        fi
-        rm -f "$tmp_zip"
-    fi
+    echo -e " \033[1;31m✖ Error al actualizar el repositorio desde origin/main tras 3 intentos.\033[0m"
+    exit 1
 fi
 
 if [ "$SUCCESS" = "1" ]; then

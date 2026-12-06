@@ -57,17 +57,18 @@ iptables -t nat -F JOIF_SMARTDNS_OUT 2>/dev/null || true
 iptables -t nat -X JOIF_SMARTDNS_OUT 2>/dev/null || true
 persist_firewall
 
-rm -f /etc/joif-smartdns-client.conf /etc/joif-firewall.conf /var/log/joif-smartdns-failover.log /run/joif-smartdns-state
-rm -f /etc/sysctl.d/99-vpn-tuning.conf /etc/sysctl.d/98-joif-swap.conf /etc/security/limits.d/99-joif-vpn.conf
+rm -f /etc/joif-smartdns-client.conf /etc/joif-firewall.conf /var/log/joif-smartdns-failover.log /var/log/joif-limitador.log /var/log/joif-limitador.log.tmp /run/joif-smartdns-state
+rm -f /etc/sysctl.d/99-vpn-tuning.conf /etc/sysctl.d/98-joif-swap.conf /etc/modules-load.d/joif-bbr.conf /etc/security/limits.d/99-joif-vpn.conf
 rm -f /etc/ssh/sshd_config.d/99-vpn-speed.conf /etc/ssh/sshd_config.d/95-joif-banner.conf /etc/ssh/sshd_config.d/90-joif-hardening.conf
 safe_reload_ssh 2>/dev/null || true
+groupdel joif_tunnels 2>/dev/null || true
 
 echo -e "${blue}[3/4] Eliminando comandos de terminal y autoinicio...${plain}"
 rm -f /usr/bin/menu /usr/local/bin/menu /bin/menu /usr/bin/joif-update /usr/local/bin/joif-update /usr/bin/joif-bbr /usr/bin/bbr /usr/local/bin/joif-smartdns /usr/local/bin/joif-firewall /bin/JOIF-badvpn
 sed -i '/alias menu=/d;\|/usr/bin/menu|d' /root/.bashrc 2>/dev/null || true
 
 echo -e "${blue}[4/4] Removiendo directorio /root/joif-core...${plain}"
-rm -rf /root/joif-core /tmp/core.zip /run/joif_public_ip /root/.JOIF_welcome_done
+rm -rf /root/joif-core /tmp/core.zip /run/joif_public_ip /root/.JOIF_welcome_done /root/.JOIF_domain
 
 echo -e "\n${green}✅ JOIF CLOUD desinstalado limpiamente. Tu acceso SSH sigue intacto.${plain}\n"
 exit 0

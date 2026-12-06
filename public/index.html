@@ -53,7 +53,7 @@
             <div class="kpi-card">
               <span class="kpi-label">Conexiones en Vivo</span>
               <span class="kpi-value" style="color:var(--green)" id="kpiOnline">-</span>
-              <span class="kpi-sub">Sesiones SSH / Dropbear</span>
+              <span class="kpi-sub">Sesiones SSH activas</span>
             </div>
             <div class="kpi-card">
               <span class="kpi-label">Tráfico Acumulado</span>
@@ -307,7 +307,7 @@
         const s = await apiFetch('/api/system/status');
         document.getElementById('topbarHost').textContent = `${s.hostname || location.hostname} • Puerto ${s.port || 3000}`;
         document.getElementById('kpiActive').textContent = s.active_users ?? 0;
-        document.getElementById('kpiTotal').textContent = `Total: ${s.total_users ?? 0} (${s.expired_users ?? 0} venc. / ${s.revoked_users ?? 0} bloq.)`;
+        document.getElementById('kpiTotal').textContent = `Total: ${s.total_users ?? 0} (${s.expired_users ?? 0} venc. / ${s.revoked_users ?? 0} bloq.${s.quota_exhausted_users ? ` / ${s.quota_exhausted_users} cuota` : ''})`;
         document.getElementById('kpiOnline').textContent = s.online_connections ?? 0;
         document.getElementById('kpiTraffic').textContent = s.total_gb_used || '0.00 MB';
         document.getElementById('kpiRam').textContent = `${s.ram_percent ?? 0}%`;
@@ -388,6 +388,7 @@
         const isExpired = !Number.isFinite(expMs) || expMs <= now;
         let badge = '<span class="badge badge-green"><span class="dot"></span>ACTIVA</span>';
         if (u.status === 'revoked') badge = '<span class="badge badge-red"><span class="dot"></span>BLOQUEADA</span>';
+        else if (u.status === 'quota_exhausted') badge = '<span class="badge badge-amber"><span class="dot"></span>CUOTA AGOTADA</span>';
         else if (isExpired || u.status !== 'active') badge = '<span class="badge badge-red"><span class="dot"></span>VENCIDA</span>';
         else if (daysLeft <= 5) badge = `<span class="badge badge-amber"><span class="dot"></span>${daysLeft}d</span>`;
 

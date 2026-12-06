@@ -21,7 +21,7 @@ ejecutar_autolink() {
         ui_title "AUTOCONFIGURACIÓN Y VINCULACIÓN (AUTO-LINK)"
         echo -e "  ${white}Prepara este VPS para recibir cuentas desde tu Portal Web.${plain}"
         echo -e "  ${gray}1. Configura OpenSSH (/bin/false + PasswordAuth + sshd -t)${plain}"
-        echo -e "  ${gray}2. Asegura puertos en firewall (22, 80, 443, API, 7300)${plain}"
+        echo -e "  ${gray}2. Asegura puertos en firewall (22, 80, 443 y API en STANDALONE)${plain}"
         echo -e "  ${gray}3. Garantiza API_KEY única y servicio joif.service activo${plain}"
         echo -e "  ${gray}4. Registra el nodo en tu portal vía JSON seguro (jq)${plain}"
         ui_subline
@@ -87,13 +87,17 @@ EOF
     local api_port
     api_port=$(get_api_port)
     echo -e "\n${blue}[3/5] Asegurando reglas de Firewall (idempotentes)...${plain}"
-    for p in 22 80 443 "$api_port" 7300; do
+    for p in 22 80 443; do
         ensure_firewall_port "$p" "tcp"
     done
-    ensure_firewall_port 7300 "udp"
-    ensure_firewall_port 7200 "udp"
-    persist_firewall
-    echo -e "  ${green}✔ Puertos 22, 80, 443, ${api_port} y 7300/7200 habilitados.${plain}"
+    if is_managed_mode; then
+        close_external_api_port "$api_port"
+        echo -e "  ${green}✔ Puertos 22, 80 y 443 habilitados (API ${api_port} cerrada externamente en modo MANAGED).${plain}"
+    else
+        ensure_firewall_port "$api_port" "tcp"
+        persist_firewall
+        echo -e "  ${green}✔ Puertos 22, 80, 443 y ${api_port} habilitados.${plain}"
+    fi
 
     echo -e "\n${blue}[4/5] Verificando API_KEY y salud de joif.service...${plain}"
     mkdir -p "$JOIF_DIR"
@@ -186,45 +190,6 @@ EOF
     fi
 }
 
-close_external_api_port() {
-    local port="${1:-3000}"
-    [[ "$port" =~ ^[0-9]+$ ]] || return 0
-    if command -v ufw >/dev/null 2>&1; then
-        ufw delete allow "${port}/tcp" >/dev/null 2>&1 || true
-        ufw delete allow "${port}" >/dev/null 2>&1 || true
-        ufw deny in proto tcp to any port "$port" >/dev/null 2>&1 || true
-    fi
-    if command -v iptables >/dev/null 2>&1; then
-        while iptables -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; do :; done
-        iptables -C INPUT ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null \
-            || iptables -I INPUT 1 ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null \
-            || true
-    fi
-    if command -v ip6tables >/dev/null 2>&1 && ip6tables -L INPUT -n >/dev/null 2>&1; then
-        while ip6tables -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; do :; done
-        ip6tables -C INPUT ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null \
-            || ip6tables -I INPUT 1 ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null \
-            || true
-    fi
-    persist_firewall
-}
-
-reopen_external_api_port() {
-    local port="${1:-3000}"
-    [[ "$port" =~ ^[0-9]+$ ]] || return 0
-    if command -v ufw >/dev/null 2>&1; then
-        ufw delete deny in proto tcp to any port "$port" >/dev/null 2>&1 || true
-    fi
-    if command -v iptables >/dev/null 2>&1; then
-        while iptables -D INPUT ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null; do :; done
-    fi
-    if command -v ip6tables >/dev/null 2>&1 && ip6tables -L INPUT -n >/dev/null 2>&1; then
-        while ip6tables -D INPUT ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null; do :; done
-    fi
-    ensure_firewall_port "$port" "tcp"
-    persist_firewall
-}
-
 configurar_auspex_sync() {
     local env_file="/root/joif-core/.env"
     touch "$env_file"
@@ -296,9 +261,10 @@ configurar_auspex_sync() {
                 close_external_api_port "$managed_api_port"
             fi
 
-            # Aplicar firewall Anti-SSRF + SPAM + Torrent y reiniciar joif + joif-proxy
+            # Aplicar firewall Anti-SSRF + SPAM + Torrent y reiniciar joif + joif-proxy (+ joif-telegram si activo)
             bash /root/joif-core/modules/network/firewall_manager.sh --enable-default >/dev/null 2>&1 || true
             systemctl restart joif joif-proxy 2>/dev/null || true
+            systemctl is-active --quiet joif-telegram && systemctl restart joif-telegram 2>/dev/null || true
             echo -e "\n  ${green}✔ Nodo pasado a modo MANAGED (${in_id} -> ${in_url}).${plain}"
             echo -e "  ${gray}joif-limitador deshabilitado, puerto externo 3000/tcp cerrado y puerto 80 aislado a /check* y /health.${plain}"
             pause
@@ -314,6 +280,7 @@ configurar_auspex_sync() {
             standalone_api_port=$(get_api_port)
             reopen_external_api_port "${standalone_api_port:-3000}"
             systemctl restart joif joif-proxy 2>/dev/null || true
+            systemctl is-active --quiet joif-telegram && systemctl restart joif-telegram 2>/dev/null || true
             echo -e "\n  ${yellow}● Nodo restaurado a modo STANDALONE autónomo.${plain}"
             pause
             ;;
@@ -329,7 +296,7 @@ menu_vinculacion() {
     while true; do
         draw_header
         local mode_lbl="${yellow}[STANDALONE]${plain}"
-        if grep -q '^AUSPEX_SYNC_URL=.' /root/joif-core/.env 2>/dev/null && grep -q '^AUSPEX_NODE_TOKEN=.' /root/joif-core/.env 2>/dev/null; then
+        if is_managed_mode; then
             mode_lbl="${green}[MANAGED: AUSPEX]${plain}"
         fi
         echo -e "  ${yellow}VINCULACIÓN CENTRALIZADA ${mode_lbl}${plain}"

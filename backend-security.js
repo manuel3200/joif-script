@@ -561,7 +561,8 @@ function validateUserPatch(body, existingUser, now = Date.now()) {
   if (body.hwid !== undefined && body.hwid !== null && body.hwid !== '') {
     const trimmed = String(body.hwid).trim();
     if (!trimmed || trimmed.length > 128 || !/^[A-Za-z0-9_-]+$/.test(trimmed)) throw Error('HWID inválido.');
-    patch.hwid = linuxName(trimmed);
+    patch.hwid = trimmed;
+    patch.nativeUsername = trimmed.length > 32 ? deriveHwidUsername(trimmed) : linuxName(trimmed);
   }
   if (body.add_days !== undefined || body.set_days !== undefined || body.expiration_date !== undefined) {
     let targetMs;

@@ -17,7 +17,17 @@ fmt_date_dmy() {
     fi
 }
 
+managed_mode_blocked_notice() {
+    echo -e "\n  ${yellow}⚠ Nodo en modo MANAGED (Auspex Sync).${plain}"
+    echo -e "  ${gray}Las cuentas se administran desde ${cyan}panel.joif.net${gray}; esta acción local está deshabilitada.${plain}"
+    pause
+}
+
 crear_usuario() {
+    if is_managed_mode; then
+        managed_mode_blocked_notice
+        return
+    fi
     ui_title "CREAR CUENTA VPN"
     echo -e "  ${green}[1]${plain} Cuenta SSH Estándar (Usuario + Contraseña)"
     echo -e "  ${green}[2]${plain} Cuenta Demo Rápida (6 horas, 2 conexiones)"
@@ -42,8 +52,14 @@ crear_usuario() {
 
             read -r -p "$(echo -e "${white}Días de vigencia [30]: ${plain}")" u_days
             u_days="${u_days:-30}"
+            if [[ ! "$u_days" =~ ^[1-9][0-9]*$ ]]; then
+                echo -e "${red}✖ Días de vigencia inválidos (entero >= 1).${plain}"; sleep 1; return
+            fi
             read -r -p "$(echo -e "${white}Límite de conexiones [1]: ${plain}")" u_lim
             u_lim="${u_lim:-1}"
+            if [[ ! "$u_lim" =~ ^[1-9][0-9]*$ ]]; then
+                echo -e "${red}✖ Límite de conexiones inválido (entero >= 1).${plain}"; sleep 1; return
+            fi
             read -r -p "$(echo -e "${white}Límite de datos en GB [Enter = 0 Ilimitado]: ${plain}")" u_gb
             u_gb="${u_gb:-0}"
             [[ ! "$u_gb" =~ ^[0-9]+([.][0-9]+)?$ ]] && u_gb="0"
@@ -94,6 +110,9 @@ crear_usuario() {
 
             read -r -p "$(echo -e "${white}Días de vigencia [30]: ${plain}")" u_days
             u_days="${u_days:-30}"
+            if [[ ! "$u_days" =~ ^[1-9][0-9]*$ ]]; then
+                echo -e "${red}✖ Días de vigencia inválidos (entero >= 1).${plain}"; sleep 1; return
+            fi
             read -r -p "$(echo -e "${white}Límite de datos en GB [Enter = 0 Ilimitado]: ${plain}")" u_gb
             u_gb="${u_gb:-0}"
             [[ ! "$u_gb" =~ ^[0-9]+([.][0-9]+)?$ ]] && u_gb="0"
@@ -123,12 +142,20 @@ crear_usuario() {
         return
     fi
 
+    local effective_username=""
+    if [ "$tipo" = "3" ]; then
+        effective_username=$(echo "$API_BODY" | jq -r '.user.username // .username // empty' 2>/dev/null)
+    fi
+
     get_sys_info
     ui_title "CUENTA CREADA CON ÉXITO"
     echo -e "  ${gray}Host / Dominio :${plain} ${white}${DOMAIN}${plain} ${gray}(${IP})${plain}"
     echo -e "  ${gray}Cliente        :${plain} ${green}${summary_user}${plain}"
     if [ -n "$summary_hwid" ]; then
         echo -e "  ${gray}HWID           :${plain} ${cyan}${summary_hwid}${plain}"
+        if [ -n "$effective_username" ] && [ "$effective_username" != "$summary_hwid" ]; then
+            echo -e "  ${gray}Usuario SSH    :${plain} ${white}${effective_username}${plain}"
+        fi
     else
         echo -e "  ${gray}Contraseña     :${plain} ${yellow}${summary_pass}${plain}"
     fi
@@ -169,6 +196,8 @@ listar_usuarios() {
         local badge="${green}ACTIVO${plain}"
         if [ "$ustatus" = "revoked" ]; then
             badge="${red}BLOQ${plain}"
+        elif [ "$ustatus" = "quota_exhausted" ]; then
+            badge="${yellow}CUOTA${plain}"
         elif [ "$ustatus" != "active" ]; then
             badge="${yellow}VENC${plain}"
         fi
@@ -208,8 +237,13 @@ seleccionar_usuario_desde_api() {
         local tag=""
         [ -n "$uhwid" ] && [ "$uhwid" != "null" ] && tag=" ${cyan}[HWID]${plain}"
         local st="${green}[ACTIVO]${plain}"
-        [ "$ustatus" = "revoked" ] && st="${red}[BLOQ]${plain}"
-        [ "$ustatus" = "expired" ] && st="${yellow}[VENC]${plain}"
+        if [ "$ustatus" = "revoked" ]; then
+            st="${red}[BLOQ]${plain}"
+        elif [ "$ustatus" = "quota_exhausted" ]; then
+            st="${yellow}[CUOTA]${plain}"
+        elif [ "$ustatus" != "active" ]; then
+            st="${yellow}[VENC]${plain}"
+        fi
         printf "  ${white}[%2d]${plain} %-18s %b%b\n" "$idx" "${ualias:-$uname}" "$st" "$tag"
         ((idx++))
     done < <(echo "$API_BODY" | jq -r '.[] | [.username, (.alias // ""), .status, (.hwid // "")] | @tsv')
@@ -234,6 +268,10 @@ seleccionar_usuario_desde_api() {
 }
 
 editar_renovar_usuario() {
+    if is_managed_mode; then
+        managed_mode_blocked_notice
+        return
+    fi
     ui_title "EDITAR / RENOVAR USUARIO"
     seleccionar_usuario_desde_api || return
 
@@ -307,6 +345,10 @@ editar_renovar_usuario() {
 }
 
 bloquear_desbloquear_usuario() {
+    if is_managed_mode; then
+        managed_mode_blocked_notice
+        return
+    fi
     ui_title "BLOQUEAR / DESBLOQUEAR CUENTA"
     seleccionar_usuario_desde_api || return
 
@@ -333,6 +375,10 @@ bloquear_desbloquear_usuario() {
 }
 
 eliminar_usuario() {
+    if is_managed_mode; then
+        managed_mode_blocked_notice
+        return
+    fi
     ui_title "ELIMINAR USUARIOS"
     echo -e "  ${green}[1]${plain} Eliminar 1 usuario"
     echo -e "  ${green}[2]${plain} Eliminar solo usuarios vencidos"
@@ -358,6 +404,11 @@ eliminar_usuario() {
             ;;
         2)
             joif_api_call "GET" "/api/users"
+            if [ "$API_HTTP_CODE" != "200" ]; then
+                echo -e "  ${red}✖ Error consultando usuarios (HTTP ${API_HTTP_CODE}).${plain}"
+                pause
+                return
+            fi
             local now_sec removed=0
             now_sec=$(date +%s)
             while IFS=$'\t' read -r uname uexp; do
@@ -378,7 +429,13 @@ eliminar_usuario() {
             read -r -p "$(echo -e "${red}Escribe BORRAR para eliminar TODAS las cuentas: ${plain}")" conf_all
             if [ "$conf_all" = "BORRAR" ]; then
                 joif_api_call "DELETE" "/api/users"
-                echo -e "  ${green}✔ Todas las cuentas han sido eliminadas.${plain}"
+                if [ "$API_HTTP_CODE" = "200" ]; then
+                    echo -e "  ${green}✔ Todas las cuentas han sido eliminadas.${plain}"
+                else
+                    local err_msg
+                    err_msg=$(echo "$API_BODY" | jq -r '.error // empty' 2>/dev/null)
+                    echo -e "  ${red}✖ Error (HTTP ${API_HTTP_CODE}): ${err_msg:-$API_BODY}${plain}"
+                fi
             else
                 echo -e "  ${yellow}Operación cancelada.${plain}"
             fi
@@ -564,8 +621,9 @@ After=network.target
 [Service]
 Type=simple
 User=root
-WorkingDirectory=${JOIF_DIR}
+Environment=NODE_ENV=production
 Environment=PORT=${port_input}
+WorkingDirectory=${JOIF_DIR}
 ExecStart=${node_bin} server.js
 Restart=always
 RestartSec=3
@@ -576,8 +634,15 @@ EOF
                 systemctl daemon-reload
                 systemctl enable joif >/dev/null 2>&1
                 systemctl restart joif
-                ensure_firewall_port "$port_input" "tcp"
-                persist_firewall
+                if is_managed_mode; then
+                    close_external_api_port "$port_input"
+                    if [ "$port_input" != "3000" ]; then
+                        close_external_api_port "3000"
+                    fi
+                else
+                    ensure_firewall_port "$port_input" "tcp"
+                    persist_firewall
+                fi
 
                 local ok=0
                 for _ in 1 2 3 4 5; do
@@ -604,6 +669,7 @@ EOF
             3)
                 rm -f "${JOIF_DIR}/.session-secret"
                 systemctl restart joif 2>/dev/null || true
+                systemctl is-active --quiet joif-proxy && systemctl restart joif-proxy 2>/dev/null || true
                 echo -e "  ${green}✔ Clave JWT rotada. Todas las sesiones web previas expiraron.${plain}"
                 pause
                 ;;
@@ -624,18 +690,24 @@ EOF
 }
 
 purgar_demos_vencidas() {
+    if is_managed_mode; then
+        managed_mode_blocked_notice
+        return
+    fi
     ui_title "PURGA DE CUENTAS DEMO VENCIDAS"
     echo -e "  ${gray}Las demos vencidas se purgan automáticamente 24h después de expirar.${plain}"
     echo -e "  ${white}¿Deseas eliminar AHORA todas las cuentas Demo ya vencidas?${plain}\n"
     read -r -p "$(echo -e "  ${yellow}Confirmar purga inmediata [s/N]: ${plain}")" cf
     [[ ! "$cf" =~ ^[SsYy]$ ]] && return
     joif_api_call "POST" "/api/users/purge-demos" '{"grace_hours":0}'
-    if [ "$JOIF_API_CODE" = "200" ]; then
+    if [ "$API_HTTP_CODE" = "200" ]; then
         local msg
-        msg=$(echo "$JOIF_API_BODY" | jq -r '.message // "Purga completada."' 2>/dev/null)
+        msg=$(echo "$API_BODY" | jq -r '.message // "Purga completada."' 2>/dev/null)
         echo -e "\n  ${green}✔ ${msg}${plain}"
     else
-        echo -e "\n  ${red}✖ Error HTTP ${JOIF_API_CODE}: ${JOIF_API_BODY}${plain}"
+        local err_msg
+        err_msg=$(echo "$API_BODY" | jq -r '.error // empty' 2>/dev/null)
+        echo -e "\n  ${red}✖ Error HTTP ${API_HTTP_CODE}: ${err_msg:-$API_BODY}${plain}"
     fi
     pause
 }

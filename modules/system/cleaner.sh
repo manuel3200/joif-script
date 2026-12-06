@@ -5,6 +5,13 @@
 
 source /root/joif-core/core/utils.sh 2>/dev/null
 
+trim_limitador_log() {
+    if [ -f /var/log/joif-limitador.log ]; then
+        tail -n 100 /var/log/joif-limitador.log > /var/log/joif-limitador.log.tmp \
+            && mv -f /var/log/joif-limitador.log.tmp /var/log/joif-limitador.log
+    fi
+}
+
 while true; do
     clear
     draw_header
@@ -35,9 +42,7 @@ while true; do
         3)
             echo -e "\n${yellow}[*] Vaciando registros masivos...${plain}"
             journalctl --vacuum-time=3d >/dev/null 2>&1
-            if [ -f /var/log/joif-limitador.log ]; then
-                tail -n 100 /var/log/joif-limitador.log > /tmp/limitador.tmp && mv /tmp/limitador.tmp /var/log/joif-limitador.log
-            fi
+            trim_limitador_log
             echo -e "${green}✔ Logs reducidos y optimizados.${plain}"
             pause
             ;;
@@ -47,9 +52,7 @@ while true; do
             apt-get clean -y >/dev/null 2>&1
             apt-get autoremove -y >/dev/null 2>&1
             journalctl --vacuum-time=3d >/dev/null 2>&1
-            if [ -f /var/log/joif-limitador.log ]; then
-                tail -n 100 /var/log/joif-limitador.log > /tmp/limitador.tmp && mv /tmp/limitador.tmp /var/log/joif-limitador.log
-            fi
+            trim_limitador_log
             echo -e "${green}✔ ¡Limpieza profunda completada al 100%!${plain}"
             pause
             ;;

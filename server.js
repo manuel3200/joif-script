@@ -19,7 +19,15 @@ const sendInternalError = (res, tag, err) => (
 
 const app = express();
 if (typeof app.disable === 'function') app.disable('x-powered-by');
-app.use(cors());
+app.use((req, res, next) => {
+  if (typeof res.setHeader === 'function') {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+  }
+  next();
+});
+app.use(['/health', '/api/health', '/check', '/api/check', '/checkUser', '/api/checkUser'], cors());
 app.use(express.json({ limit: '100kb' }));
 if (typeof express.urlencoded === 'function') app.use(express.urlencoded({ extended: false, limit: '100kb' }));
 
@@ -27,6 +35,15 @@ if (typeof express.urlencoded === 'function') app.use(express.urlencoded({ exten
 const MANAGED_PANEL_DISABLED_ERROR = {
   error: 'Panel web local deshabilitado en modo MANAGED. Usa panel.joif.net.'
 };
+const MANAGED_USER_MUTATION_ERROR = {
+  error: 'Operación deshabilitada en modo MANAGED. Gestiona las cuentas desde panel.joif.net / Auspex.'
+};
+function rejectIfManaged(res) {
+  const mode = typeof security.getOperatingMode === 'function' ? security.getOperatingMode(process.env) : 'STANDALONE';
+  if (mode !== 'MANAGED') return false;
+  res.status(403).json(MANAGED_USER_MUTATION_ERROR);
+  return true;
+}
 function isLocalPanelPath(reqPath) {
   let clean = String(reqPath || '/');
   try { clean = decodeURIComponent(clean); } catch (_) {}
@@ -104,8 +121,11 @@ const authMiddleware = (req, res, next) => {
   const token = authHeader && authHeader.split(' ')[1];
   if (!token) return res.status(401).json({ error: 'Acceso denegado' });
 
-  jwt.verify(token, SESSION_SECRET, (err, user) => {
+  jwt.verify(token, SESSION_SECRET, { algorithms: ['HS256'] }, (err, user) => {
     if (err) return res.status(403).json({ error: 'Token inválido o expirado' });
+    if (user && user.pwdChangeRequired && req.path !== '/api/auth/change-password') {
+      return res.status(403).json({ error: 'Debes cambiar la contraseña inicial antes de operar.' });
+    }
     req.user = user;
     next();
   });
@@ -138,7 +158,7 @@ app.post('/api/auth/login', async (req, res) => {
     if (username === adminUser && security.verifyPassword(password, adminPass)) {
       if (!adminPass.startsWith('scrypt$')) await db.query("UPDATE admin_config SET value = ? WHERE key = 'admin_pass'", [security.hashPassword(password)]);
       const secret = SESSION_SECRET;
-      const token = jwt.sign({ username: adminUser }, secret, { expiresIn: '12h' });
+      const token = jwt.sign({ username: adminUser, pwdChangeRequired: needsChange }, secret, { expiresIn: '12h' });
       res.json({ token, needsChange });
     } else {
       res.status(401).json({ error: 'Credenciales incorrectas' });
@@ -155,7 +175,10 @@ app.post('/api/auth/change-password', authMiddleware, async (req, res) => {
     if (typeof newPassword !== 'string' || newPassword.length < 12 || newPassword.length > 256) return res.status(400).json({ error: 'La contraseña debe tener entre 12 y 256 caracteres.' });
     await db.query("UPDATE admin_config SET value = ? WHERE key = 'admin_pass'", [security.hashPassword(newPassword)]);
     await db.query("UPDATE admin_config SET value = 'false' WHERE key = 'needs_password_change'");
-    res.json({ success: true });
+    const userRes = await db.query("SELECT value FROM admin_config WHERE key = 'admin_user'");
+    const adminUser = userRes.rows[0]?.value || (req.user && req.user.username) || 'admin';
+    const token = jwt.sign({ username: adminUser }, SESSION_SECRET, { expiresIn: '12h' });
+    res.json({ success: true, token });
   } catch (err) {
     return sendInternalError(res, 'API', err);
   }
@@ -213,6 +236,7 @@ app.get('/api/users', authMiddleware, async (req, res) => {
 
 // Crear usuario (Registra en DB y ejecuta comando en Linux)
 app.post('/api/users', authMiddleware, async (req, res) => {
+  if (rejectIfManaged(res)) return;
   let account, dataLimitBytes = 0;
   try {
     account = security.validateAccount(req.body || {});
@@ -271,6 +295,7 @@ app.post('/api/users', authMiddleware, async (req, res) => {
 });
 
 app.delete('/api/users/:username', authMiddleware, async (req, res) => {
+  if (rejectIfManaged(res)) return;
   try {
     const target = req.params.username;
     const result = await db.query('SELECT id, username, hwid, alias FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE LIMIT 1', [target, target]);
@@ -319,6 +344,7 @@ app.delete('/api/users', authMiddleware, async (req, res) => {
 });
 
 app.post('/api/users/:username/revoke', authMiddleware, async (req, res) => {
+  if (rejectIfManaged(res)) return;
   try {
     const target = req.params.username;
     const result = await db.query('SELECT id, username, hwid, alias FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE LIMIT 1', [target, target]);
@@ -338,6 +364,7 @@ app.post('/api/users/:username/revoke', authMiddleware, async (req, res) => {
 });
 
 app.post('/api/users/:username/unlock', authMiddleware, async (req, res) => {
+  if (rejectIfManaged(res)) return;
   try {
     const target = req.params.username;
     const result = await db.query('SELECT id, username, hwid, alias, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE LIMIT 1', [target, target]);
@@ -364,6 +391,7 @@ app.post('/api/users/:username/unlock', authMiddleware, async (req, res) => {
 });
 
 const handlePatchUser = async (req, res) => {
+  if (rejectIfManaged(res)) return;
   try {
     const target = req.params.username;
     const result = await db.query('SELECT id, username, password, hwid, alias, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, max_connections, status, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE LIMIT 1', [target, target]);
@@ -384,18 +412,24 @@ const handlePatchUser = async (req, res) => {
     let nextBytesUsed = patch.reset_traffic ? 0 : (Number(row.bytes_used) || 0);
     let nextStatus = row.status;
 
-    if (patch.hwid && patch.hwid !== row.username) {
-      const dup = await db.query('SELECT id FROM users WHERE (username = ? OR hwid = ?) AND id != ?', [patch.hwid, patch.hwid, row.id]);
+    const patchNative = patch.nativeUsername || patch.hwid;
+    if (patch.hwid && (patchNative !== row.username || patch.hwid !== row.hwid)) {
+      const dup = await db.query(
+        'SELECT id FROM users WHERE (username = ? OR username = ? OR hwid = ? OR hwid = ?) AND id != ?',
+        [patchNative, patch.hwid, patchNative, patch.hwid, row.id]
+      );
       if (dup.rowCount) return res.status(409).json({ error: 'El nuevo HWID ya está asignado a otra cuenta.' });
       if (process.platform === 'linux') {
         await withLinuxMutex(async () => {
-          try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', currentNative]); } catch (e) { if (e.exitCode !== 1 && e.exitCode !== 2) throw e; }
-          await security.run('sudo', ['-n', 'usermod', '-l', patch.hwid, '--', currentNative]);
-          await security.run('sudo', ['-n', 'chpasswd'], patch.hwid + ':' + patch.hwid + '\n');
+          if (patchNative !== currentNative) {
+            try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', currentNative]); } catch (e) { if (e.exitCode !== 1 && e.exitCode !== 2) throw e; }
+            await security.run('sudo', ['-n', 'usermod', '-l', patchNative, '--', currentNative]);
+          }
+          await security.run('sudo', ['-n', 'chpasswd'], `${patchNative}:${patch.hwid}\n`);
         });
       }
-      currentNative = patch.hwid;
-      nextUsername = patch.hwid;
+      currentNative = patchNative;
+      nextUsername = patchNative;
       nextPassword = patch.hwid;
       nextHwid = patch.hwid;
     } else if (patch.password !== undefined) {
@@ -453,6 +487,7 @@ app.post('/api/users/:username/update', authMiddleware, handlePatchUser);
 
 // Purga manual de cuentas Demo vencidas (24h por defecto, o grace_hours=0 para limpiar todas las vencidas ahora)
 app.post('/api/users/purge-demos', authMiddleware, async (req, res) => {
+  if (rejectIfManaged(res)) return;
   try {
     const reconciler = require('./account-reconciler');
     if (typeof reconciler.purgeExpiredDemos !== 'function') {
@@ -474,13 +509,14 @@ app.get('/api/system/status', authMiddleware, async (req, res) => {
       try { await trafficCollector.flushToDb(db); } catch (_) {}
     }
     const telemetry = typeof security.getHostTelemetry === 'function' ? security.getHostTelemetry() : {};
-    const usersRes = await db.query('SELECT status, expiration_date, COALESCE(bytes_used, 0) AS bytes_used FROM users');
+    const usersRes = await db.query('SELECT status, expiration_date, expires_at_ms, COALESCE(bytes_used, 0) AS bytes_used FROM users');
     const now = Date.now();
-    let activeUsers = 0, expiredUsers = 0, revokedUsers = 0, totalBytes = 0;
+    let activeUsers = 0, expiredUsers = 0, revokedUsers = 0, quotaExhaustedUsers = 0, totalBytes = 0;
     for (const u of usersRes.rows) {
       totalBytes += Number(u.bytes_used) > 0 ? Number(u.bytes_used) : 0;
-      const exp = Date.parse(u.expiration_date);
+      const exp = Number(u.expires_at_ms) || Date.parse(u.expiration_date);
       if (u.status === 'revoked') revokedUsers++;
+      else if (u.status === 'quota_exhausted') quotaExhaustedUsers++;
       else if (u.status !== 'active' || !Number.isFinite(exp) || exp <= now) expiredUsers++;
       else activeUsers++;
     }
@@ -522,7 +558,7 @@ app.get('/api/system/status', authMiddleware, async (req, res) => {
         await security.run('iptables', ['-t', 'nat', '-C', 'OUTPUT', '-j', 'JOIF_SMARTDNS_OUT']);
         services.smartdns = true;
       } catch (_) {}
-      for (const fwChain of ['JOIF_FW_TORRENT', 'JOIF_FW_SPAM', 'JOIF_FW_CUSTOM']) {
+      for (const fwChain of ['JOIF_FW_TORRENT', 'JOIF_FW_SPAM', 'JOIF_FW_SSRF', 'JOIF_FW_CUSTOM']) {
         try {
           await security.run('iptables', ['-C', 'OUTPUT', '-j', fwChain]);
           services.firewall = true;
@@ -538,6 +574,7 @@ app.get('/api/system/status', authMiddleware, async (req, res) => {
       active_users: activeUsers,
       expired_users: expiredUsers,
       revoked_users: revokedUsers,
+      quota_exhausted_users: quotaExhaustedUsers,
       online_connections: onlineConnections,
       total_bytes_used: totalBytes,
       total_gb_used: typeof security.formatTrafficBytes === 'function' ? security.formatTrafficBytes(totalBytes) : '0.00 MB',
@@ -581,7 +618,10 @@ app.get(['/health', '/api/health'], async (req, res) => {
 // Obtener todos los usuarios array simple (CheckUser Global - Protegido para evitar enumeración pública)
 app.get(['/check', '/api/check'], authMiddleware, async (req, res) => {
   try {
-    const userRes = await db.query('SELECT username FROM users WHERE status = \'active\' AND julianday(expiration_date) > julianday(\'now\')');
+    const userRes = await db.query(
+      "SELECT username FROM users WHERE status = 'active' AND (expires_at_ms > ? OR (expires_at_ms IS NULL AND julianday(expiration_date) > julianday('now')))",
+      [Date.now()]
+    );
     const userList = userRes.rows.map(row => row.username);
     res.json(userList);
   } catch (err) {

@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
-const { createProxyServer, parseTarget, parsePorts } = require('./proxy');
+const { createProxyServer, parseTarget, parsePorts, resolveHighWaterMark } = require('./proxy');
 
 test('parseTarget extracts valid local ports and falls back safely', () => {
   assert.equal(parseTarget('127.0.0.1:22', 22), 22);
@@ -267,7 +267,7 @@ test('parsePorts parses multi-port lists safely and falls back to [80]', () => {
   assert.deepEqual(parsePorts(null), [80]);
 });
 
-test('proxy forwards /panel, PATCH /api/ and multiplexes /v2ray without breaking SSH WS', async (t) => {
+test('proxy forwards /panel and PATCH /api/ without breaking SSH WS', async (t) => {
   const mockApi = net.createServer((sock) => {
     sock.on('data', (d) => {
       const text = d.toString();
@@ -279,23 +279,13 @@ test('proxy forwards /panel, PATCH /api/ and multiplexes /v2ray without breaking
     });
   });
 
-  const mockV2 = net.createServer((sock) => {
-    sock.on('data', (d) => {
-      if (d.toString().startsWith('GET /v2ray')) {
-        sock.write('HTTP/1.1 101 Switching Protocols\r\nX-Backend: V2Ray\r\n\r\n');
-      }
-    });
-  });
-
   const apiPort = await new Promise((res) => mockApi.listen(0, '127.0.0.1', () => res(mockApi.address().port)));
-  const v2rayPort = await new Promise((res) => mockV2.listen(0, '127.0.0.1', () => res(mockV2.address().port)));
-  const proxy = createProxyServer({ apiPort, sshPort: 22, v2rayPort, v2rayPath: '/v2ray' });
+  const proxy = createProxyServer({ apiPort, sshPort: 22 });
   const proxyPort = await new Promise((res) => proxy.listen(0, '127.0.0.1', () => res(proxy.address().port)));
 
   t.after(() => {
     proxy.close();
     mockApi.close();
-    mockV2.close();
   });
 
   const sendReq = (raw, expectStr) => new Promise((resolve, reject) => {
@@ -314,9 +304,6 @@ test('proxy forwards /panel, PATCH /api/ and multiplexes /v2ray without breaking
 
   const patchResp = await sendReq('PATCH /api/users/joif01 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}', '"updated":true');
   assert.ok(patchResp.includes('"updated":true'));
-
-  const v2Resp = await sendReq('GET /v2ray HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n', 'X-Backend: V2Ray');
-  assert.ok(v2Resp.includes('X-Backend: V2Ray'));
 });
 
 test('VPS-01: MANAGED mode blocks Keep-Alive 2nd request to /api/users, bare /api/check, and path traversal /health/../login.html', async (t) => {
@@ -543,4 +530,201 @@ test('proxy blocks LF-LF + CRLF-CRLF HTTP request smuggling and supports TCP hal
   });
   assert.ok(halfCloseResp.startsWith('HTTP/1.1 200 OK'), `Esperaba 200 OK en half-close, recibió: ${halfCloseResp.slice(0, 60)}`);
   assert.ok(halfCloseResp.includes('{"ok":true,"path":"/health"}'));
+});
+
+test('proxy coalesces concurrent managed lease checks via single-flight leasePending', async (t) => {
+  const mockSsh = net.createServer((sock) => sock.write('SSH-OK\r\n'));
+  const sshPort = await new Promise((res) => mockSsh.listen(0, '127.0.0.1', () => res(mockSsh.address().port)));
+
+  let getConfigCalls = 0;
+  const mockDb = {
+    getConfig: async (key) => {
+      getConfigCalls++;
+      await new Promise((res) => setTimeout(res, 30));
+      return key === 'auspex_lease_expired' ? '0' : String(Date.now() + 60000);
+    }
+  };
+
+  const proxy = createProxyServer({ db: mockDb, sshPort, managed: true });
+  const proxyPort = await new Promise((res) => proxy.listen(0, '127.0.0.1', () => res(proxy.address().port)));
+  t.after(() => { proxy.close(); mockSsh.close(); });
+
+  const openWs = () => new Promise((resolve, reject) => {
+    const c = net.createConnection({ port: proxyPort, host: '127.0.0.1' });
+    let buf = '';
+    c.on('error', reject);
+    c.on('connect', () => {
+      c.write('GET / HTTP/1.1\r\nHost: bug.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+    });
+    c.on('data', (d) => {
+      buf += d.toString();
+      if (buf.includes('101 Switching Protocols')) {
+        c.destroy();
+        resolve(buf);
+      }
+    });
+  });
+
+  await Promise.all([openWs(), openWs(), openWs(), openWs(), openWs()]);
+  assert.equal(getConfigCalls, 2);
+});
+
+test('proxy enforces MAX_PENDING_HANDSHAKES cap and releases slots once headers finish', async (t) => {
+  const mockSsh = net.createServer((sock) => sock.write('SSH-OK\r\n'));
+  const sshPort = await new Promise((res) => mockSsh.listen(0, '127.0.0.1', () => res(mockSsh.address().port)));
+
+  const proxy = createProxyServer({ db: null, sshPort, managed: false, maxPendingHandshakes: 2 });
+  const proxyPort = await new Promise((res) => proxy.listen(0, '127.0.0.1', () => res(proxy.address().port)));
+  t.after(() => { proxy.close(); mockSsh.close(); });
+
+  const slow1 = net.createConnection({ port: proxyPort, host: '127.0.0.1' });
+  const slow2 = net.createConnection({ port: proxyPort, host: '127.0.0.1' });
+  await Promise.all([
+    new Promise((res) => slow1.on('connect', res)),
+    new Promise((res) => slow2.on('connect', res))
+  ]);
+  slow1.write('GET / HTTP/1.1\r\nHost: a');
+  slow2.write('GET / HTTP/1.1\r\nHost: b');
+  await new Promise((res) => setTimeout(res, 20));
+
+  const rejected = await new Promise((resolve) => {
+    const c3 = net.createConnection({ port: proxyPort, host: '127.0.0.1' });
+    c3.on('close', () => resolve(true));
+    c3.on('error', () => resolve(true));
+  });
+  assert.equal(rejected, true);
+
+  let slow1Buf = '';
+  const slow1Upgraded = new Promise((resolve) => {
+    slow1.on('data', (d) => {
+      slow1Buf += d.toString();
+      if (slow1Buf.includes('101 Switching Protocols')) resolve(true);
+    });
+  });
+  slow1.write('\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+  await slow1Upgraded;
+
+  const accepted = await new Promise((resolve, reject) => {
+    const c4 = net.createConnection({ port: proxyPort, host: '127.0.0.1' });
+    let buf = '';
+    c4.on('error', reject);
+    c4.on('connect', () => {
+      c4.write('GET / HTTP/1.1\r\nHost: c\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+    });
+    c4.on('data', (d) => {
+      buf += d.toString();
+      if (buf.includes('101 Switching Protocols')) {
+        c4.destroy();
+        resolve(true);
+      }
+    });
+  });
+  assert.equal(accepted, true);
+
+  slow1.destroy();
+  slow2.destroy();
+});
+
+test('Bug 1 fix: clientSocket.pause() preserves TCP bytes sent during async DB await', async (t) => {
+  let sshReceived = '';
+  const mockSsh = net.createServer((sock) => {
+    sock.setNoDelay(true);
+    sock.on('data', (d) => {
+      sshReceived += d.toString();
+      if (sshReceived.includes('SSH-2.0-SentDuringAwait')) {
+        sock.write('SSH-PAUSED-OK\r\n');
+      }
+    });
+  });
+  const sshPort = await new Promise((res) => mockSsh.listen(0, '127.0.0.1', () => res(mockSsh.address().port)));
+
+  let dbStartedResolve;
+  const dbStarted = new Promise((res) => { dbStartedResolve = res; });
+  const slowDb = {
+    query: async () => {
+      dbStartedResolve();
+      await new Promise((res) => setTimeout(res, 50));
+      return {
+        rowCount: 1,
+        rows: [{ username: 'v_0123456789abcdef01234567', status: 'active', expiration_date: '2099-01-01T00:00:00Z', expires_at_ms: Date.parse('2099-01-01T00:00:00Z') }]
+      };
+    }
+  };
+
+  const proxy = createProxyServer({ db: slowDb, sshPort, managed: false });
+  const proxyPort = await new Promise((res) => proxy.listen(0, '127.0.0.1', () => res(proxy.address().port)));
+  t.after(() => { proxy.close(); mockSsh.close(); });
+
+  const client = net.createConnection({ port: proxyPort, host: '127.0.0.1' });
+  let out = '';
+  const donePromise = new Promise((resolve, reject) => {
+    client.on('error', reject);
+    client.on('data', (d) => {
+      out += d.toString();
+      if (out.includes('SSH-PAUSED-OK')) resolve();
+    });
+  });
+
+  await new Promise((res) => client.on('connect', res));
+  client.write('GET / HTTP/1.1\r\nHost: bug.com\r\nX-HWID: VALID_HWID_AWAIT\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+
+  await dbStarted;
+  client.write('SSH-2.0-SentDuringAwait\r\n');
+
+  await donePromise;
+  assert.ok(out.includes('101 Switching Protocols'));
+  assert.ok(sshReceived.includes('SSH-2.0-SentDuringAwait'));
+  client.destroy();
+});
+
+test('Bug 2 fix: resolveHighWaterMark validates [4096..1048576] safely without ERR_OUT_OF_RANGE', async (t) => {
+  assert.equal(resolveHighWaterMark(undefined), 32768);
+  assert.equal(resolveHighWaterMark(''), 32768);
+  assert.equal(resolveHighWaterMark('-512'), 32768);
+  assert.equal(resolveHighWaterMark('0'), 32768);
+  assert.equal(resolveHighWaterMark('1024'), 32768);
+  assert.equal(resolveHighWaterMark('2097152'), 32768);
+  assert.equal(resolveHighWaterMark('16384.5'), 32768);
+  assert.equal(resolveHighWaterMark('bad'), 32768);
+  assert.equal(resolveHighWaterMark('16384'), 16384);
+  assert.equal(resolveHighWaterMark(65536), 65536);
+  assert.equal(resolveHighWaterMark(1048576), 1048576);
+
+  const proxy = createProxyServer({ db: null, sshPort: 22, managed: false, highWaterMark: -100 });
+  const port = await new Promise((res) => proxy.listen(0, '127.0.0.1', () => res(proxy.address().port)));
+  assert.ok(port > 0);
+  proxy.close();
+});
+
+test('B-03: createProxyServer({ db: null, managed: false }) does not instantiate ./db or create database.sqlite', (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'joif-proxy-nodb-'));
+  for (const f of ['proxy.js', 'backend-security.js']) {
+    fs.copyFileSync(path.join(__dirname, f), path.join(dir, f));
+  }
+  fs.writeFileSync(
+    path.join(dir, 'db.js'),
+    'globalThis.__proxyB03DbLoaded = true;\nmodule.exports = { query: async () => ({ rows: [], rowCount: 0 }) };\n'
+  );
+  t.after(() => {
+    delete globalThis.__proxyB03DbLoaded;
+    delete require.cache[path.join(dir, 'proxy.js')];
+    delete require.cache[path.join(dir, 'db.js')];
+    delete require.cache[path.join(dir, 'backend-security.js')];
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const isolatedProxyMod = require(path.join(dir, 'proxy.js'));
+  globalThis.__proxyB03DbLoaded = false;
+
+  const pNoDb = isolatedProxyMod.createProxyServer({ db: null, sshPort: 22, managed: false });
+  pNoDb.close();
+  assert.equal(globalThis.__proxyB03DbLoaded, false, 'db: null no debe cargar ./db');
+  assert.equal(fs.existsSync(path.join(dir, 'database.sqlite')), false);
+
+  const pWithDefaultDb = isolatedProxyMod.createProxyServer({ sshPort: 22, managed: false });
+  pWithDefaultDb.close();
+  assert.equal(globalThis.__proxyB03DbLoaded, true, 'cuando db es undefined debe cargar ./db');
 });

@@ -20,10 +20,27 @@ echo -e "    ${green}Aceleración Gaming, Anti-Bufferbloat y Baja Latencia${plai
 echo -e "${cyan}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${plain}"
 
 echo -e "\n ${yellow}[*] Paso 1: Habilitando módulo de congestión TCP BBR...${plain}"
+mkdir -p /etc/modules-load.d /etc/sysctl.d
+printf 'tcp_bbr\n' > /etc/modules-load.d/joif-bbr.conf
+chmod 644 /etc/modules-load.d/joif-bbr.conf
 modprobe tcp_bbr 2>/dev/null || true
 
-echo -e " ${yellow}[*] Paso 2: Aplicando configuración de kernel sysctl...${plain}"
-cat << 'EOF' > /etc/sysctl.d/99-vpn-tuning.conf
+TOTAL_RAM_MB=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)
+[[ ! "$TOTAL_RAM_MB" =~ ^[0-9]+$ ]] && TOTAL_RAM_MB=1024
+if [ "$TOTAL_RAM_MB" -le 1536 ]; then
+    TCP_MEM_MAX=1048576
+    TCP_RMEM_LINE="4096 131072 1048576"
+    TCP_WMEM_LINE="4096 65536 1048576"
+    SYN_BACKLOG_VAL=2048
+else
+    TCP_MEM_MAX=16777216
+    TCP_RMEM_LINE="4096 131072 16777216"
+    TCP_WMEM_LINE="4096 65536 16777216"
+    SYN_BACKLOG_VAL=8192
+fi
+
+echo -e " ${yellow}[*] Paso 2: Aplicando configuración de kernel sysctl (RAM detectada: ${TOTAL_RAM_MB} MB)...${plain}"
+cat << EOF > /etc/sysctl.d/99-vpn-tuning.conf
 # Cola de paquetes FQ y Algoritmo de Congestión BBR (Google)
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -35,7 +52,7 @@ net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
 
 # Límite de búfer de cola no enviada para minimizar latencia (anti-bufferbloat)
-net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_notsent_lowat = 32768
 
 # Descubrimiento dinámico de MTU para evitar agujeros negros de paquetes en 4G
 net.ipv4.tcp_mtu_probing = 1
@@ -46,18 +63,21 @@ net.ipv4.tcp_fin_timeout = 15
 
 # Escalado de ventana TCP para aprovechar todo el ancho de banda
 net.ipv4.tcp_adv_win_scale = 1
+net.ipv4.tcp_moderate_rcvbuf = 1
 
-# Optimización de búferes de recepción y envío TCP para alto ancho de banda
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.ipv4.tcp_rmem = 4096 87380 16777216
-net.ipv4.tcp_wmem = 4096 65536 16777216
+# Optimización de búferes de recepción y envío TCP adaptados a RAM (${TOTAL_RAM_MB} MB)
+net.core.rmem_max = ${TCP_MEM_MAX}
+net.core.wmem_max = ${TCP_MEM_MAX}
+net.ipv4.tcp_rmem = ${TCP_RMEM_LINE}
+net.ipv4.tcp_wmem = ${TCP_WMEM_LINE}
 
 # Búferes UDP para gaming (Free Fire, COD, VoIP) y BadVPN
 net.ipv4.udp_rmem_min = 16384
 net.ipv4.udp_wmem_min = 16384
+net.core.somaxconn = 4096
 net.core.netdev_max_backlog = 10000
-net.ipv4.tcp_max_syn_backlog = 8192
+net.ipv4.tcp_max_syn_backlog = ${SYN_BACKLOG_VAL}
+vm.overcommit_memory = 0
 
 # Reenvío de paquetes IP (IPv4 y IPv6)
 net.ipv4.ip_forward = 1
@@ -106,7 +126,7 @@ filter_ssh_algos() {
     echo "$result"
 }
 
-CIPHERS_LIST=$(filter_ssh_algos cipher "chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr,aes128-cbc,aes192-cbc,aes256-cbc")
+CIPHERS_LIST=$(filter_ssh_algos cipher "aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr,aes128-cbc,aes192-cbc,aes256-cbc")
 KEX_LIST=$(filter_ssh_algos kex "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group-exchange-sha256,diffie-hellman-group14-sha256,diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1")
 MACS_LIST=$(filter_ssh_algos mac "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-256,hmac-sha2-512,hmac-sha1,hmac-md5")
 KEYS_LIST=$(filter_ssh_algos key "ssh-rsa,ecdsa-sha2-nistp256,ssh-ed25519")
@@ -117,6 +137,7 @@ KEYS_LIST=$(filter_ssh_algos key "ssh-rsa,ecdsa-sha2-nistp256,ssh-ed25519")
 ClientAliveInterval 20
 ClientAliveCountMax 3
 TCPKeepAlive yes
+LoginGraceTime 20
 
 # Desactivar compresión SSH (ahorra CPU del servidor y reduce 5-10ms de latencia)
 Compression no

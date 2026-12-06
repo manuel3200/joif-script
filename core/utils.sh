@@ -14,10 +14,51 @@ export white="\e[1;37m"
 export gray="\e[0;90m"
 export plain="\e[0m"
 
-export JOIF_DIR="/root/joif-core"
-export JOIF_ENV="${JOIF_DIR}/.env"
-export JOIF_DB="${JOIF_DIR}/database.sqlite"
+export JOIF_DIR="${JOIF_DIR:-/root/joif-core}"
+export JOIF_ENV="${JOIF_ENV:-${JOIF_DIR}/.env}"
+export JOIF_DB="${JOIF_DB:-${JOIF_DIR}/database.sqlite}"
 export JOIF_IP_CACHE="/run/joif_public_ip"
+
+# Devuelve 0 (true) si el nodo opera en modo MANAGED (Auspex Sync) y 1 si es STANDALONE
+is_managed_mode() {
+    local env_file="${JOIF_ENV:-/root/joif-core/.env}"
+    local op_mode="" sync_url="" node_token=""
+    if [ -f "$env_file" ]; then
+        local k v
+        while IFS='=' read -r k v || [ -n "${k:-}" ]; do
+            k="${k%$'\r'}"
+            v="${v%$'\r'}"
+            k="${k#"${k%%[![:space:]]*}"}"
+            k="${k%"${k##*[![:space:]]}"}"
+            [ -z "$k" ] && continue
+            [[ "$k" == \#* ]] && continue
+
+            v="${v#"${v%%[![:space:]]*}"}"
+            v="${v%"${v##*[![:space:]]}"}"
+            if [[ ${#v} -ge 2 && "${v:0:1}" == '"' && "${v: -1}" == '"' ]]; then
+                v="${v:1:${#v}-2}"
+            elif [[ ${#v} -ge 2 && "${v:0:1}" == "'" && "${v: -1}" == "'" ]]; then
+                v="${v:1:${#v}-2}"
+            fi
+            v="${v#"${v%%[![:space:]]*}"}"
+            v="${v%"${v##*[![:space:]]}"}"
+
+            case "$k" in
+                OPERATING_MODE) op_mode="$v" ;;
+                AUSPEX_SYNC_URL) sync_url="$v" ;;
+                AUSPEX_NODE_TOKEN) node_token="$v" ;;
+            esac
+        done < "$env_file"
+    fi
+
+    if [ "${op_mode^^}" = "MANAGED" ]; then
+        return 0
+    fi
+    if [ -n "$sync_url" ] && [ -n "$node_token" ]; then
+        return 0
+    fi
+    return 1
+}
 
 # =========================================================================
 # Helpers de UI (60 columnas consistentes)
@@ -186,16 +227,64 @@ ensure_firewall_port() {
     fi
     if command -v ufw >/dev/null 2>&1; then
         ufw allow "${port}/${proto}" >/dev/null 2>&1 || true
+    elif command -v ip6tables >/dev/null 2>&1 && ip6tables -L INPUT -n >/dev/null 2>&1; then
+        ip6tables -C INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1 \
+            || ip6tables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1 \
+            || true
     fi
 }
 
 persist_firewall() {
     if command -v netfilter-persistent >/dev/null 2>&1; then
         netfilter-persistent save >/dev/null 2>&1 || true
-    elif command -v iptables-save >/dev/null 2>&1; then
+    else
         mkdir -p /etc/iptables 2>/dev/null || true
-        iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+        if command -v iptables-save >/dev/null 2>&1; then
+            iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+        fi
+        if command -v ip6tables-save >/dev/null 2>&1; then
+            ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
+        fi
     fi
+}
+
+close_external_api_port() {
+    local port="${1:-3000}"
+    [[ "$port" =~ ^[0-9]+$ ]] || return 0
+    if command -v ufw >/dev/null 2>&1; then
+        ufw delete allow "${port}/tcp" >/dev/null 2>&1 || true
+        ufw delete allow "${port}" >/dev/null 2>&1 || true
+        ufw deny in proto tcp to any port "$port" >/dev/null 2>&1 || true
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        while iptables -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; do :; done
+        iptables -C INPUT ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null \
+            || iptables -I INPUT 1 ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null \
+            || true
+    fi
+    if command -v ip6tables >/dev/null 2>&1 && ip6tables -L INPUT -n >/dev/null 2>&1; then
+        while ip6tables -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; do :; done
+        ip6tables -C INPUT ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null \
+            || ip6tables -I INPUT 1 ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null \
+            || true
+    fi
+    persist_firewall
+}
+
+reopen_external_api_port() {
+    local port="${1:-3000}"
+    [[ "$port" =~ ^[0-9]+$ ]] || return 0
+    if command -v ufw >/dev/null 2>&1; then
+        ufw delete deny in proto tcp to any port "$port" >/dev/null 2>&1 || true
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        while iptables -D INPUT ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null; do :; done
+    fi
+    if command -v ip6tables >/dev/null 2>&1 && ip6tables -L INPUT -n >/dev/null 2>&1; then
+        while ip6tables -D INPUT ! -i lo -p tcp --dport "$port" -j DROP 2>/dev/null; do :; done
+    fi
+    ensure_firewall_port "$port" "tcp"
+    persist_firewall
 }
 
 # Llama a la API local (única fuente de verdad). Exporta API_HTTP_CODE y API_BODY.
