@@ -522,24 +522,56 @@ function allSessions(psOutput) {
   }
   return result;
 }
-function createRateLimiter({ windowMs = 60000, max = 60 } = {}) {
+function createRateLimiter({ windowMs = 60000, max = 60, maxEntries = 10000 } = {}) {
+  const cap = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : 10000;
+  const sweepIntervalMs = Math.max(5000, Number(windowMs) > 0 ? Number(windowMs) : 60000);
   const buckets = new Map();
-  return function check(key, now = Date.now()) {
-    const id = String(key || 'unknown');
-    if (buckets.size > 5000) {
-      for (const [k, entry] of buckets.entries()) {
-        if (entry.resetAt <= now) buckets.delete(k);
-      }
+  let lastSweepAt = null;
+
+  function pruneExpired(now) {
+    for (const [k, entry] of buckets.entries()) {
+      if (entry.resetAt <= now) buckets.delete(k);
     }
+    lastSweepAt = now;
+  }
+
+  function check(key, now = Date.now()) {
+    const id = String(key || 'unknown');
+    if (lastSweepAt === null) lastSweepAt = now;
+
     let entry = buckets.get(id);
-    if (!entry || entry.resetAt <= now) {
+    if (entry && entry.resetAt > now) {
+      // LRU ligero: mover la entrada activa al final del Map
+      buckets.delete(id);
+      buckets.set(id, entry);
+      if ((now - lastSweepAt) >= sweepIntervalMs) {
+        pruneExpired(now);
+      }
+    } else {
+      if (entry) buckets.delete(id);
+      if (buckets.size >= cap || (now - lastSweepAt) >= sweepIntervalMs) {
+        pruneExpired(now);
+      }
+      while (buckets.size >= cap) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey === undefined) break;
+        buckets.delete(oldestKey);
+      }
       entry = { count: 0, resetAt: now + windowMs };
       buckets.set(id, entry);
     }
+
     entry.count += 1;
     const allowed = entry.count <= max;
-    return { allowed, remaining: Math.max(0, max - entry.count), retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
-  };
+    return {
+      allowed,
+      remaining: Math.max(0, max - entry.count),
+      retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000))
+    };
+  }
+
+  Object.defineProperty(check, 'size', { get: () => buckets.size });
+  return check;
 }
 function validateUserPatch(body, existingUser, now = Date.now()) {
   const patch = {};

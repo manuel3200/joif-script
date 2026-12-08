@@ -83,8 +83,19 @@ vm.overcommit_memory = 0
 net.ipv4.ip_forward = 1
 EOF
 
-sysctl --system > /dev/null 2>&1
-echo -e " ${green}✔ Módulo TCP BBR, búferes y colas FQ aplicados con éxito.${plain}"
+sysctl_out=$(sysctl --system 2>&1)
+sysctl_rc=$?
+if [ "$sysctl_rc" -ne 0 ]; then
+    echo -e " ${yellow}⚠ sysctl --system finalizó con advertencias/errores (código ${sysctl_rc}); algunos parámetros del kernel pueden no haberse aplicado:${plain}"
+    sysctl_errs=$(printf '%s\n' "$sysctl_out" | grep -iE 'error|invalid|denied|cannot|unknown|no such|failed|permission|read-only|sysctl:' | tail -n 10 || true)
+    if [ -n "$sysctl_errs" ]; then
+        printf '%s\n' "$sysctl_errs" | sed 's/^/   /'
+    elif [ -n "$sysctl_out" ]; then
+        printf '%s\n' "$sysctl_out" | tail -n 10 | sed 's/^/   /'
+    fi
+else
+    echo -e " ${green}✔ Módulo TCP BBR, búferes y colas FQ aplicados con éxito.${plain}"
+fi
 
 echo -e "\n ${yellow}[*] Paso 3: Optimizando servidor OpenSSH para baja latencia...${plain}"
 mkdir -p /etc/ssh/sshd_config.d

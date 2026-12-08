@@ -7,6 +7,28 @@ SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURC
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 source "${SCRIPT_DIR}/../../core/utils.sh" 2>/dev/null || source /root/joif-core/core/utils.sh 2>/dev/null
 
+normalize_autolink_portal_url() {
+    local url="${1:-}"
+    url="${url#"${url%%[![:space:]]*}"}"
+    url="${url%"${url##*[![:space:]]}"}"
+    printf '%s' "${url%/}"
+}
+
+is_safe_autolink_portal_url() {
+    local url="${1:-}"
+    [[ -z "$url" || "$url" =~ [[:space:]] ]] && return 1
+    local lower="${url,,}"
+    local https_re='^https://(\[[0-9a-f:]+\]|[a-z0-9]([a-z0-9._-]*[a-z0-9])?)(:[0-9]+)?(/.*)?$'
+    local local_http_re='^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/.*)?$'
+    if [[ "$lower" =~ $https_re ]]; then
+        return 0
+    fi
+    if [[ "$lower" =~ $local_http_re ]]; then
+        return 0
+    fi
+    return 1
+}
+
 ejecutar_autolink() {
     local portal_arg="${1:-}"
     local token_arg="${2:-}"
@@ -15,6 +37,15 @@ ejecutar_autolink() {
     local is_cli=0
     if [ "$force_cli" = "cli" ] || [ -n "$token_arg" ]; then
         is_cli=1
+    fi
+
+    if [ -n "$portal_arg" ]; then
+        local precheck_url
+        precheck_url=$(normalize_autolink_portal_url "$portal_arg")
+        if ! is_safe_autolink_portal_url "$precheck_url"; then
+            echo -e "  ${red}✖ URL del portal rechazada: se exige https:// para hosts remotos (http:// solo permitido en 127.0.0.1, localhost o [::1]).${plain}"
+            return 1
+        fi
     fi
 
     if [ "$is_cli" -eq 0 ]; then
@@ -145,12 +176,18 @@ EOF
         [[ "$in_lim" =~ ^[0-9]+$ ]] && vps_limit="$in_lim"
     fi
 
-    portal_url="${portal_url%/}"
+    portal_url=$(normalize_autolink_portal_url "$portal_url")
+    if ! is_safe_autolink_portal_url "$portal_url"; then
+        echo -e "  ${red}✖ URL del portal rechazada: se exige https:// para hosts remotos (http:// solo permitido en 127.0.0.1, localhost o [::1]).${plain}"
+        [ "$is_cli" -eq 0 ] && pause
+        return 1
+    fi
     if [ -z "$portal_key" ]; then
         echo -e "  ${red}✖ Token de vinculación requerido (sin valor por defecto inseguro).${plain}"
         [ "$is_cli" -eq 0 ] && pause
         return 1
     fi
+    echo -e "  ${gray}Destino de vinculación:${plain} ${white}${portal_url}${plain}"
 
     local payload
     payload=$(jq -n \

@@ -390,13 +390,21 @@ app.post('/api/users/:username/unlock', authMiddleware, async (req, res) => {
   if (rejectIfManaged(res)) return;
   try {
     const target = req.params.username;
-    const result = await db.query('SELECT id, username, hwid, alias, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE LIMIT 1', [target, target]);
+    const result = await db.query(
+      'SELECT id, username, hwid, alias, status, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes FROM users WHERE username = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE LIMIT 1',
+      [target, target]
+    );
     if (!result.rowCount) return res.status(404).json({ error: 'Usuario no encontrado.' });
     const row = result.rows[0];
     const nativeName = security.linuxName(row.username);
     const expMs = Number(row.expires_at_ms) > 0 ? Number(row.expires_at_ms) : Date.parse(row.expiration_date);
     if (!Number.isFinite(expMs) || expMs <= Date.now()) {
       return res.status(400).json({ error: 'La cuenta está vencida; renueva su fecha antes de desbloquearla.' });
+    }
+    const bytesUsed = Number(row.bytes_used) > 0 ? Number(row.bytes_used) : 0;
+    const dataLimitBytes = Number(row.data_limit_bytes) > 0 ? Number(row.data_limit_bytes) : 0;
+    if (dataLimitBytes > 0 && bytesUsed >= dataLimitBytes) {
+      return res.status(400).json({ error: 'La cuenta alcanzó su límite de datos; reinicia el tráfico o amplía la cuota antes de reactivarla.' });
     }
     const chageDate = typeof security.computeChageDate === 'function'
       ? security.computeChageDate(expMs)
@@ -423,86 +431,150 @@ const handlePatchUser = async (req, res) => {
     let patch;
     try { patch = security.validateUserPatch(req.body || {}, row); } catch (e) { return res.status(400).json({ error: e.message }); }
 
-    let currentNative = security.linuxName(row.username);
-    let nextUsername = row.username;
-    let nextPassword = row.password;
-    let nextHwid = row.hwid;
-    let nextAlias = patch.alias !== undefined ? patch.alias : row.alias;
-    let nextMax = patch.max_connections !== undefined ? patch.max_connections : row.max_connections;
-    let nextExp = patch.expiresAt !== undefined ? patch.expiresAt : row.expiration_date;
-    let nextExpMs = patch.expiresAtMs !== undefined ? patch.expiresAtMs : (Number(row.expires_at_ms) || Date.parse(row.expiration_date) || 0);
-    let nextLimitBytes = patch.data_limit_bytes !== undefined ? patch.data_limit_bytes : (Number(row.data_limit_bytes) || 0);
-    let nextBytesUsed = patch.reset_traffic ? 0 : (Number(row.bytes_used) || 0);
-    let nextStatus = row.status;
+    const out = await withLinuxMutex(async () => {
+      const patchNative = patch.nativeUsername || patch.hwid;
+      const hwidChanged = Boolean(patch.hwid && (patchNative !== row.username || patch.hwid !== row.hwid));
+      if (hwidChanged) {
+        const dup = await db.query(
+          'SELECT id FROM users WHERE (username = ? COLLATE NOCASE OR username = ? COLLATE NOCASE OR (hwid IS NOT NULL AND (hwid = ? COLLATE NOCASE OR hwid = ? COLLATE NOCASE))) AND id != ?',
+          [patchNative, patch.hwid, patchNative, patch.hwid, row.id]
+        );
+        if (dup.rowCount) return { conflict: true };
+      }
 
-    const patchNative = patch.nativeUsername || patch.hwid;
-    if (patch.hwid && (patchNative !== row.username || patch.hwid !== row.hwid)) {
-      const dup = await db.query(
-        'SELECT id FROM users WHERE (username = ? OR username = ? OR hwid = ? OR hwid = ?) AND id != ?',
-        [patchNative, patch.hwid, patchNative, patch.hwid, row.id]
-      );
-      if (dup.rowCount) return res.status(409).json({ error: 'El nuevo HWID ya está asignado a otra cuenta.' });
-      if (process.platform === 'linux') {
-        await withLinuxMutex(async () => {
-          if (patchNative !== currentNative) {
-            try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', currentNative]); } catch (e) { if (e.exitCode !== 1 && e.exitCode !== 2) throw e; }
-            await security.run('sudo', ['-n', 'usermod', '-l', patchNative, '--', currentNative]);
+      const origNative = security.linuxName(row.username);
+      const origExpMs = Number(row.expires_at_ms) > 0 ? Number(row.expires_at_ms) : Date.parse(row.expiration_date);
+      const origChageDate = (row.status === 'revoked' || row.status === 'quota_exhausted')
+        ? '0'
+        : (Number.isFinite(origExpMs)
+          ? (typeof security.computeChageDate === 'function' ? security.computeChageDate(origExpMs) : new Date(Math.ceil(origExpMs / 86400000) * 86400000).toISOString().slice(0, 10))
+          : '1970-01-02');
+
+      let currentNative = origNative;
+      let nextUsername = row.username;
+      let nextPassword = row.password;
+      let nextHwid = row.hwid;
+      const nextAlias = patch.alias !== undefined ? patch.alias : row.alias;
+      const nextMax = patch.max_connections !== undefined ? patch.max_connections : row.max_connections;
+      const nextExp = patch.expiresAt !== undefined ? patch.expiresAt : row.expiration_date;
+      const nextExpMs = patch.expiresAtMs !== undefined ? patch.expiresAtMs : (Number(row.expires_at_ms) || Date.parse(row.expiration_date) || 0);
+      const nextLimitBytes = patch.data_limit_bytes !== undefined ? patch.data_limit_bytes : (Number(row.data_limit_bytes) || 0);
+      const nextBytesUsed = patch.reset_traffic ? 0 : (Number(row.bytes_used) || 0);
+      let nextStatus = row.status;
+
+      const quotaOkNow = nextLimitBytes === 0 || nextBytesUsed < nextLimitBytes;
+      const dateFutureNow = Number.isFinite(nextExpMs) && nextExpMs > Date.now();
+      const shouldUnlock = quotaOkNow && dateFutureNow && ((patch.expiresAt !== undefined && patch.isFuture && row.status !== 'revoked') || row.status === 'quota_exhausted');
+
+      let renamed = false;
+      let passwordChanged = false;
+      let chageChanged = false;
+      let unlockedInLinux = false;
+
+      try {
+        if (hwidChanged) {
+          if (process.platform === 'linux') {
+            if (patchNative !== currentNative) {
+              try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', currentNative]); } catch (e) { if (e.exitCode !== 1 && e.exitCode !== 2) throw e; }
+              await security.run('sudo', ['-n', 'usermod', '-l', patchNative, '--', currentNative]);
+              currentNative = patchNative;
+              renamed = true;
+            }
+            await security.run('sudo', ['-n', 'chpasswd'], `${patchNative}:${patch.hwid}\n`);
+            passwordChanged = true;
+          } else {
+            currentNative = patchNative;
           }
-          await security.run('sudo', ['-n', 'chpasswd'], `${patchNative}:${patch.hwid}\n`);
-        });
-      }
-      currentNative = patchNative;
-      nextUsername = patchNative;
-      nextPassword = patch.hwid;
-      nextHwid = patch.hwid;
-    } else if (patch.password !== undefined) {
-      if (process.platform === 'linux') {
-        const chArgs = typeof security.isSha512Crypt === 'function' && security.isSha512Crypt(patch.password)
-          ? ['-n', 'chpasswd', '-e']
-          : ['-n', 'chpasswd'];
-        await withLinuxMutex(() => security.run('sudo', chArgs, currentNative + ':' + patch.password + '\n'));
-      }
-      nextPassword = patch.password;
-    }
-
-    const quotaOkNow = nextLimitBytes === 0 || nextBytesUsed < nextLimitBytes;
-    const dateFutureNow = Number.isFinite(nextExpMs) && nextExpMs > Date.now();
-    const shouldUnlock = (patch.expiresAt !== undefined && patch.isFuture) || (row.status === 'quota_exhausted' && quotaOkNow && dateFutureNow);
-
-    if (patch.expiresAt !== undefined || shouldUnlock) {
-      if (process.platform === 'linux') {
-        const chageDate = patch.chageDate || (typeof security.computeChageDate === 'function' ? security.computeChageDate(nextExpMs) : new Date(Math.ceil(nextExpMs / 86400000) * 86400000).toISOString().slice(0, 10));
-        await withLinuxMutex(async () => {
-          await security.run('sudo', ['-n', 'chage', '-E', chageDate, '--', currentNative]);
-          if (shouldUnlock) {
-            await security.run('sudo', ['-n', 'usermod', '-U', '--', currentNative]);
+          nextUsername = patchNative;
+          nextPassword = patch.hwid;
+          nextHwid = patch.hwid;
+        } else if (patch.password !== undefined) {
+          if (process.platform === 'linux') {
+            const chArgs = typeof security.isSha512Crypt === 'function' && security.isSha512Crypt(patch.password)
+              ? ['-n', 'chpasswd', '-e']
+              : ['-n', 'chpasswd'];
+            await security.run('sudo', chArgs, currentNative + ':' + patch.password + '\n');
+            passwordChanged = true;
           }
-        });
-      }
-      if (shouldUnlock && row.status !== 'active') {
-        nextStatus = 'active';
-      }
-    }
+          nextPassword = patch.password;
+        }
 
-    await db.query(
-      'UPDATE users SET username = ?, password = ?, hwid = ?, alias = ?, max_connections = ?, expiration_date = ?, expires_at_ms = ?, status = ?, bytes_used = ?, data_limit_bytes = ? WHERE id = ?',
-      [nextUsername, nextPassword, nextHwid, nextAlias, nextMax, nextExp, nextExpMs, nextStatus, nextBytesUsed, nextLimitBytes, row.id]
-    );
+        if ((patch.expiresAt !== undefined && row.status === 'active') || shouldUnlock) {
+          if (process.platform === 'linux') {
+            const chageDate = patch.chageDate || (typeof security.computeChageDate === 'function' ? security.computeChageDate(nextExpMs) : new Date(Math.ceil(nextExpMs / 86400000) * 86400000).toISOString().slice(0, 10));
+            await security.run('sudo', ['-n', 'chage', '-E', chageDate, '--', currentNative]);
+            chageChanged = true;
+            if (shouldUnlock) {
+              await security.run('sudo', ['-n', 'usermod', '-U', '--', currentNative]);
+              unlockedInLinux = true;
+            }
+          }
+          if (shouldUnlock && row.status !== 'active') {
+            nextStatus = 'active';
+          }
+        }
 
-    res.json({
-      message: 'Cuenta actualizada con éxito.',
-      user: {
-        id: row.id,
-        username: nextUsername,
-        hwid: nextHwid,
-        alias: nextAlias,
-        max_connections: nextMax,
-        expiration_date: nextExp,
-        expires_at_ms: nextExpMs,
-        data_limit_bytes: nextLimitBytes,
-        status: nextStatus
+        await db.query(
+          'UPDATE users SET username = ?, password = ?, hwid = ?, alias = ?, max_connections = ?, expiration_date = ?, expires_at_ms = ?, status = ?, bytes_used = ?, data_limit_bytes = ? WHERE id = ?',
+          [nextUsername, nextPassword, nextHwid, nextAlias, nextMax, nextExp, nextExpMs, nextStatus, nextBytesUsed, nextLimitBytes, row.id]
+        );
+
+        return {
+          conflict: false,
+          user: {
+            id: row.id,
+            username: nextUsername,
+            hwid: nextHwid,
+            alias: nextAlias,
+            max_connections: nextMax,
+            expiration_date: nextExp,
+            expires_at_ms: nextExpMs,
+            data_limit_bytes: nextLimitBytes,
+            status: nextStatus
+          }
+        };
+      } catch (innerErr) {
+        if (process.platform === 'linux' && (renamed || passwordChanged || chageChanged || unlockedInLinux)) {
+          if (renamed && currentNative !== origNative) {
+            try {
+              try { await security.run('sudo', ['-n', 'pkill', '-KILL', '-u', currentNative]); } catch (e) { if (e.exitCode !== 1 && e.exitCode !== 2) throw e; }
+              await security.run('sudo', ['-n', 'usermod', '-l', origNative, '--', currentNative]);
+              currentNative = origNative;
+            } catch (rbErr) {
+              console.error('[PATCH /api/users/:username] Rollback usermod falló:', rbErr && rbErr.message ? rbErr.message : rbErr);
+            }
+          }
+          if (passwordChanged && typeof row.password === 'string' && row.password.length > 0 && !/[\r\n\0:]/.test(row.password)) {
+            try {
+              const origChArgs = typeof security.isSha512Crypt === 'function' && security.isSha512Crypt(row.password)
+                ? ['-n', 'chpasswd', '-e']
+                : ['-n', 'chpasswd'];
+              await security.run('sudo', origChArgs, `${currentNative}:${row.password}\n`);
+            } catch (rbErr) {
+              console.error('[PATCH /api/users/:username] Rollback chpasswd falló:', rbErr && rbErr.message ? rbErr.message : rbErr);
+            }
+          }
+          if (chageChanged) {
+            try {
+              await security.run('sudo', ['-n', 'chage', '-E', origChageDate, '--', currentNative]);
+            } catch (rbErr) {
+              console.error('[PATCH /api/users/:username] Rollback chage falló:', rbErr && rbErr.message ? rbErr.message : rbErr);
+            }
+          }
+          if (unlockedInLinux && row.status !== 'active') {
+            try {
+              await security.run('sudo', ['-n', 'usermod', '-L', '--', currentNative]);
+            } catch (rbErr) {
+              console.error('[PATCH /api/users/:username] Rollback usermod -L falló:', rbErr && rbErr.message ? rbErr.message : rbErr);
+            }
+          }
+        }
+        throw innerErr;
       }
     });
+
+    if (out.conflict) return res.status(409).json({ error: 'El nuevo HWID ya está asignado a otra cuenta.' });
+    res.json({ message: 'Cuenta actualizada con éxito.', user: out.user });
   } catch (e) { return sendInternalError(res, 'PATCH /api/users/:username', e); }
 };
 if (typeof app.patch === 'function') app.patch('/api/users/:username', authMiddleware, handlePatchUser);
@@ -655,34 +727,58 @@ app.get('/api/system/status', authMiddleware, async (req, res) => {
   }
 });
 
-// Healthcheck público extendido (con caché de 5s para soportar cientos de pings simultáneos)
+// Healthcheck público extendido (con caché de 5s y single-flight para soportar cientos de pings simultáneos)
 let healthCache = { at: 0, online: 0, smartdnsAr: false };
-app.get(['/health', '/api/health'], async (req, res) => {
-  const maxCapacity = Math.max(1, Number(process.env.NODE_CAPACITY) || 100);
-  if (process.platform === 'linux' && Date.now() - healthCache.at > 5000) {
-    let online = 0, smartdnsAr = false;
-    try {
-      const psOut = await security.run('ps', ['-eo', 'user:32,pid,etimes,args']);
-      online = typeof security.sessionPids === 'function' ? security.sessionPids(psOut).length : 0;
-    } catch (_) {}
-    try {
-      await security.run('iptables', ['-t', 'nat', '-C', 'OUTPUT', '-j', 'JOIF_SMARTDNS_OUT']);
-      smartdnsAr = true;
-    } catch (_) {}
-    healthCache = { at: Date.now(), online, smartdnsAr };
+let healthInFlight = null;
+
+async function probeHealthStatus() {
+  if (process.platform !== 'linux') return healthCache;
+  if (healthCache.at > 0 && Date.now() - healthCache.at <= 5000) {
+    return healthCache;
   }
-  const loadPercent = Math.min(100, Math.round((healthCache.online / maxCapacity) * 100));
-  const loadLevel = loadPercent >= 85 ? 'high' : loadPercent >= 60 ? 'medium' : 'low';
-  res.json({
-    status: 'ok',
-    service: 'joif-checkuser',
-    port: Number(process.env.PORT || 3000),
-    online_connections: healthCache.online,
-    max_capacity: maxCapacity,
-    load_percent: loadPercent,
-    load_level: loadLevel,
-    smartdns_ar: healthCache.smartdnsAr
+  if (healthInFlight) return healthInFlight;
+
+  healthInFlight = (async () => {
+    let online = 0;
+    let smartdnsAr = false;
+    await Promise.all([
+      security.run('ps', ['-eo', 'user:32,pid,etimes,args'])
+        .then((psOut) => {
+          online = typeof security.sessionPids === 'function' ? security.sessionPids(psOut).length : 0;
+        })
+        .catch(() => {}),
+      security.run('iptables', ['-t', 'nat', '-C', 'OUTPUT', '-j', 'JOIF_SMARTDNS_OUT'])
+        .then(() => { smartdnsAr = true; })
+        .catch(() => {})
+    ]);
+    healthCache = { at: Date.now(), online, smartdnsAr };
+    return healthCache;
+  })().finally(() => {
+    healthInFlight = null;
   });
+
+  return healthInFlight;
+}
+
+app.get(['/health', '/api/health'], async (req, res) => {
+  try {
+    const maxCapacity = Math.max(1, Number(process.env.NODE_CAPACITY) || 100);
+    const snapshot = await probeHealthStatus();
+    const loadPercent = Math.min(100, Math.round((snapshot.online / maxCapacity) * 100));
+    const loadLevel = loadPercent >= 85 ? 'high' : loadPercent >= 60 ? 'medium' : 'low';
+    res.json({
+      status: 'ok',
+      service: 'joif-checkuser',
+      port: Number(process.env.PORT || 3000),
+      online_connections: snapshot.online,
+      max_capacity: maxCapacity,
+      load_percent: loadPercent,
+      load_level: loadLevel,
+      smartdns_ar: snapshot.smartdnsAr
+    });
+  } catch (err) {
+    return sendInternalError(res, 'GET /health', err);
+  }
 });
 
 // Obtener todos los usuarios array simple (CheckUser Global - Protegido para evitar enumeración pública)

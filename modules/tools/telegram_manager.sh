@@ -8,31 +8,60 @@ SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 source "${SCRIPT_DIR}/../../core/utils.sh" 2>/dev/null || source /root/joif-core/core/utils.sh 2>/dev/null
 
 ENV_FILE="${JOIF_ENV:-/root/joif-core/.env}"
-TG_SVC="/etc/systemd/system/joif-telegram.service"
+TG_SVC="${JOIF_TG_SVC:-/etc/systemd/system/joif-telegram.service}"
 
 set_env_tg() {
     local key="$1" val="$2"
+    local env_file="${JOIF_ENV:-$ENV_FILE}"
     [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
     val="${val//$'\r'/}"
     val="${val//$'\n'/}"
-    touch "$ENV_FILE"
-    sed -i "/^${key}=/d" "$ENV_FILE"
-    printf '%s=%s\n' "$key" "$val" >> "$ENV_FILE"
-    chmod 600 "$ENV_FILE" 2>/dev/null || true
+    touch "$env_file"
+    sed -i "/^${key}=/d" "$env_file"
+    printf '%s=%s\n' "$key" "$val" >> "$env_file"
+    chmod 600 "$env_file" 2>/dev/null || true
+}
+
+unset_env_tg() {
+    local key="$1"
+    local env_file="${JOIF_ENV:-$ENV_FILE}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    [ -f "$env_file" ] || return 0
+    sed -i "/^${key}=/d" "$env_file"
+    chmod 600 "$env_file" 2>/dev/null || true
 }
 
 is_valid_telegram_admin_id() {
     [[ "${1:-}" =~ ^-?[0-9]+$ ]]
 }
 
+normalize_telegram_admin_user_ids() {
+    printf '%s' "${1:-}" | tr -d '\r\n' | sed 's/[[:space:]]*,[[:space:]]*/,/g; s/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+is_valid_telegram_admin_user_ids() {
+    local raw="${1:-}"
+    [[ "$raw" =~ ^[0-9]+(,[0-9]+)*$ ]] || return 1
+    local part
+    local -a parts=()
+    IFS=',' read -ra parts <<< "$raw"
+    for part in "${parts[@]}"; do
+        [[ "$part" =~ ^0+$ ]] && return 1
+    done
+    return 0
+}
+
 activar_bot() {
+    local env_file="${JOIF_ENV:-$ENV_FILE}"
+    local tg_svc="${JOIF_TG_SVC:-$TG_SVC}"
     ui_title "ACTIVAR BOT DE TELEGRAM [MODO ALFA]"
     echo -e "  ${gray}1. Crea tu bot en @BotFather y copia el Token.${plain}"
     echo -e "  ${gray}2. Obtén tu ID numérico en @userinfobot.${plain}\n"
 
-    local cur_token cur_admin
-    cur_token=$(grep -m1 '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
-    cur_admin=$(grep -m1 '^TELEGRAM_ADMIN_ID=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
+    local cur_token cur_admin cur_admin_users
+    cur_token=$(grep -m1 '^TELEGRAM_BOT_TOKEN=' "$env_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
+    cur_admin=$(grep -m1 '^TELEGRAM_ADMIN_ID=' "$env_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
+    cur_admin_users=$(grep -m1 '^TELEGRAM_ADMIN_USER_ID=' "$env_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
 
     read -r -p "$(echo -e "  ${green}► TELEGRAM_BOT_TOKEN [${cur_token:+configurado}]: ${plain}")" in_token
     in_token="${in_token:-$cur_token}"
@@ -44,20 +73,60 @@ activar_bot() {
 
     if [ -z "$in_token" ] || [ -z "$in_admin" ]; then
         echo -e "\n  ${red}✖ Debes ingresar tanto el TOKEN como tu ADMIN_ID.${plain}"
-        pause; return
+        pause; return 1
     fi
     if ! is_valid_telegram_admin_id "$in_admin"; then
         echo -e "\n  ${red}✖ TELEGRAM_ADMIN_ID inválido (debe ser numérico, ej: 123456789 o -1001234567890).${plain}"
         pause; return 1
     fi
 
+    local in_admin_users=""
+    local clear_admin_users=0
+    if [[ "$in_admin" == -* ]]; then
+        echo -e "\n  ${yellow}⚠ ID negativo detectado (grupo/supergrupo): debes autorizar al menos un TELEGRAM_ADMIN_USER_ID positivo.${plain}"
+        read -r -p "$(echo -e "  ${green}► TELEGRAM_ADMIN_USER_ID (ID numérico o lista separada por comas) [${cur_admin_users:-obligatorio}]: ${plain}")" in_admin_users
+        in_admin_users="${in_admin_users:-$cur_admin_users}"
+        in_admin_users=$(normalize_telegram_admin_user_ids "$in_admin_users")
+        if [ -z "$in_admin_users" ] || ! is_valid_telegram_admin_user_ids "$in_admin_users"; then
+            echo -e "\n  ${red}✖ TELEGRAM_ADMIN_USER_ID inválido o faltante (requerido para grupos; usa IDs numéricos positivos, ej: 123456789 o 111,222).${plain}"
+            pause; return 1
+        fi
+    else
+        local opt_hint="Enter=omitir"
+        if [ -n "$cur_admin_users" ]; then
+            opt_hint="actual: ${cur_admin_users}; Enter=mantener, '-'=limpiar"
+        fi
+        read -r -p "$(echo -e "  ${green}► TELEGRAM_ADMIN_USER_ID opcional [${opt_hint}]: ${plain}")" in_admin_users || true
+        in_admin_users=$(normalize_telegram_admin_user_ids "$in_admin_users")
+        case "${in_admin_users,,}" in
+            -|limpiar|clear|none)
+                in_admin_users=""
+                clear_admin_users=1
+                ;;
+            "")
+                in_admin_users="$cur_admin_users"
+                ;;
+            *)
+                if ! is_valid_telegram_admin_user_ids "$in_admin_users"; then
+                    echo -e "\n  ${red}✖ TELEGRAM_ADMIN_USER_ID inválido (usa IDs numéricos positivos separados por comas, ej: 123456789 o 111,222).${plain}"
+                    pause; return 1
+                fi
+                ;;
+        esac
+    fi
+
     set_env_tg "TELEGRAM_BOT_TOKEN" "$in_token"
     set_env_tg "TELEGRAM_ADMIN_ID" "$in_admin"
+    if [ -n "$in_admin_users" ]; then
+        set_env_tg "TELEGRAM_ADMIN_USER_ID" "$in_admin_users"
+    elif [ "$clear_admin_users" -eq 1 ]; then
+        unset_env_tg "TELEGRAM_ADMIN_USER_ID"
+    fi
 
     local node_bin
     node_bin=$(command -v node 2>/dev/null || echo "/usr/bin/node")
 
-    cat << EOF > "$TG_SVC"
+    cat << EOF > "$tg_svc"
 [Unit]
 Description=JOIF Cloud Telegram Admin Bot (Alpha)
 After=network-online.target joif.service
@@ -82,11 +151,14 @@ EOF
 
     if systemctl is-active --quiet joif-telegram 2>/dev/null; then
         echo -e "\n  ${green}✔ Bot de Telegram [Alfa] ACTIVO. Revisa tu chat de Telegram.${plain}"
+        pause
+        return 0
     else
         echo -e "\n  ${red}✖ El bot no pudo iniciar. Revisa los logs:${plain}"
         journalctl -u joif-telegram -n 10 --no-pager 2>/dev/null
+        pause
+        return 1
     fi
-    pause
 }
 
 desactivar_bot() {
@@ -96,13 +168,27 @@ desactivar_bot() {
     pause
 }
 
+show_telegram_status() {
+    local env_file="${JOIF_ENV:-$ENV_FILE}"
+    local tg_st="${red}[OFF]${plain}"
+    systemctl is-active --quiet joif-telegram 2>/dev/null && tg_st="${green}[ON]${plain}"
+    local st_admin st_admin_users
+    st_admin=$(grep -m1 '^TELEGRAM_ADMIN_ID=' "$env_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
+    st_admin_users=$(grep -m1 '^TELEGRAM_ADMIN_USER_ID=' "$env_file" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n')
+    echo -e "  ${white}Estado actual        : ${tg_st}${plain}"
+    echo -e "  ${white}TELEGRAM_ADMIN_ID    :${plain} ${cyan}${st_admin:-no configurado}${plain}"
+    if [[ "$st_admin" == -* ]] && [ -z "$st_admin_users" ]; then
+        echo -e "  ${white}TELEGRAM_ADMIN_USER_ID:${plain} ${red}no configurado (requerido para grupo)${plain}"
+    else
+        echo -e "  ${white}TELEGRAM_ADMIN_USER_ID:${plain} ${cyan}${st_admin_users:-no configurado (opcional en chat privado)}${plain}"
+    fi
+}
+
 menu_telegram() {
     while true; do
         draw_header
-        tg_st="${red}[OFF]${plain}"
-        systemctl is-active --quiet joif-telegram 2>/dev/null && tg_st="${green}[ON]${plain}"
         echo -e "  ${yellow}BOT DE ADMINISTRACIÓN Y ALERTAS TELEGRAM [ALFA]${plain}"
-        echo -e "  ${white}Estado actual: ${tg_st}"
+        show_telegram_status
         ui_subline
         echo -e "  ${green}[1]${plain} Activar / Configurar Token y Admin ID"
         echo -e "  ${red}[2]${plain} Desactivar Bot de Telegram"

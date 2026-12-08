@@ -181,6 +181,60 @@ test('real SQLite backend creates, checks and revokes a test account without acc
   assert.ok(!activeListZero.includes('legacy_expired_zero_ms'));
   assert.equal((await fetch(base + '/check/legacy_active_zero_ms')).status, 200);
   assert.equal((await fetch(base + '/check/legacy_expired_zero_ms')).status, 403);
+
+  // P1-07 (SQLite real): /unlock y PATCH sobre cuenta quota_exhausted conservan bloqueo hasta reset_traffic o mayor cuota
+  const rawDb3 = new sqlite3.Database(path.join(dir, 'database.sqlite'));
+  const execSql3 = (sql, params = []) => new Promise((resolve, reject) => rawDb3.run(sql, params, (e) => (e ? reject(e) : resolve())));
+  await execSql3(
+    "INSERT INTO users (username, password, hwid, alias, expiration_date, expires_at_ms, max_connections, status, bytes_used, data_limit_bytes) VALUES (?, ?, ?, ?, ?, ?, 1, 'quota_exhausted', ?, ?)",
+    ['quota_real_01', 'pass_q1', null, 'qr1', futureIso, futureMs, 2 * 1024 * 1024 * 1024, 1024 * 1024 * 1024]
+  );
+  await new Promise((resolve) => rawDb3.close(resolve));
+
+  const unlockQuotaRes = await post('/api/users/quota_real_01/unlock', {}, token);
+  assert.equal(unlockQuotaRes.status, 400);
+  assert.deepEqual(await unlockQuotaRes.json(), {
+    error: 'La cuenta alcanzó su límite de datos; reinicia el tráfico o amplía la cuota antes de reactivarla.'
+  });
+  assert.equal((await fetch(base + '/check/quota_real_01')).status, 403);
+
+  // Renovar fecha sin resetear tráfico ni ampliar cuota mantiene quota_exhausted
+  const renewOverQuota = await fetch(base + '/api/users/quota_real_01', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+    body: JSON.stringify({ add_days: 15 })
+  });
+  assert.equal(renewOverQuota.status, 200);
+  assert.equal((await renewOverQuota.json()).user.status, 'quota_exhausted');
+  assert.equal((await fetch(base + '/check/quota_real_01')).status, 403);
+
+  // Ampliar data_limit_gb por encima de bytes_used desbloquea a active
+  const raiseQuotaRes = await fetch(base + '/api/users/quota_real_01', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+    body: JSON.stringify({ data_limit_gb: 5 })
+  });
+  assert.equal(raiseQuotaRes.status, 200);
+  assert.equal((await raiseQuotaRes.json()).user.status, 'active');
+  assert.equal((await fetch(base + '/check/quota_real_01')).status, 200);
+
+  // Volver a agotar cuota y validar reset_traffic: true
+  const rawDb4 = new sqlite3.Database(path.join(dir, 'database.sqlite'));
+  await new Promise((resolve, reject) => rawDb4.run(
+    "UPDATE users SET status = 'quota_exhausted', bytes_used = ?, data_limit_bytes = ? WHERE username = ?",
+    [5 * 1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024, 'quota_real_01'],
+    (e) => (e ? reject(e) : resolve())
+  ));
+  await new Promise((resolve) => rawDb4.close(resolve));
+  assert.equal((await post('/api/users/quota_real_01/unlock', {}, token)).status, 400);
+  const resetTrafficRes = await fetch(base + '/api/users/quota_real_01', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+    body: JSON.stringify({ reset_traffic: true })
+  });
+  assert.equal(resetTrafficRes.status, 200);
+  assert.equal((await resetTrafficRes.json()).user.status, 'active');
+  assert.equal((await fetch(base + '/check/quota_real_01')).status, 200);
 });
 
 test('VPS-15: server.js in MANAGED mode blocks local web panel routes with 403 while keeping /health, /check/:id and authenticated API intact', async (t) => {
@@ -563,5 +617,356 @@ test('server.js serializes POST /api/users, rejects interactive OS shells, uses 
   const sys2 = await call('GET /api/system/status');
   assert.equal(sys2.statusCode, 200);
   assert.equal(sysProbeCalls, probesAfterFirst, 'Segunda llamada dentro de 5s debe reutilizar caché de sondas OS');
+});
+
+test('P1-03: telegram-bot exports isAuthorizedTelegramMessage without side effects and enforces fail-closed sender checks', () => {
+  const bot = require('./telegram-bot');
+  assert.equal(typeof bot.isAuthorizedTelegramMessage, 'function');
+
+  // Faltantes o bots rechazados (fail-closed)
+  assert.equal(bot.isAuthorizedTelegramMessage(null, '111222'), false);
+  assert.equal(bot.isAuthorizedTelegramMessage({}, '111222'), false);
+  assert.equal(bot.isAuthorizedTelegramMessage({ chat: { id: 111222, type: 'private' }, from: { id: 111222 } }, '111222'), false);
+  assert.equal(bot.isAuthorizedTelegramMessage({ text: '/status', from: { id: 111222 } }, '111222'), false);
+  assert.equal(bot.isAuthorizedTelegramMessage({ text: '/status', chat: { id: 111222, type: 'private' } }, '111222'), false);
+  assert.equal(bot.isAuthorizedTelegramMessage({ text: '/status', chat: { id: 111222, type: 'private' }, from: { id: 111222, is_bot: true } }, '111222'), false);
+
+  // Chat privado (adminChatId positivo)
+  assert.equal(bot.isAuthorizedTelegramMessage({ text: '/status', chat: { id: 111222, type: 'private' }, from: { id: 111222, is_bot: false } }, '111222'), true);
+  assert.equal(bot.isAuthorizedTelegramMessage({ text: '/status', chat: { id: 111222, type: 'private' }, from: { id: 999999, is_bot: false } }, '111222'), false);
+  assert.equal(bot.isAuthorizedTelegramMessage({ text: '/status', chat: { id: 111222, type: 'private' }, from: { id: 333444, is_bot: false } }, '111222', '333444,555666'), true);
+
+  // Grupo/supergrupo (adminChatId negativo): fail-closed sin TELEGRAM_ADMIN_USER_ID válido
+  const groupMsgFromAdmin = { text: '/demo', chat: { id: -100999888, type: 'supergroup' }, from: { id: 555666, is_bot: false } };
+  const groupMsgFromIntruder = { text: '/demo', chat: { id: -100999888, type: 'supergroup' }, from: { id: 777888, is_bot: false } };
+  const groupMsgFromBot = { text: '/demo', chat: { id: -100999888, type: 'supergroup' }, from: { id: 555666, is_bot: true } };
+  assert.equal(bot.isAuthorizedTelegramMessage(groupMsgFromAdmin, '-100999888'), false);
+  assert.equal(bot.isAuthorizedTelegramMessage(groupMsgFromAdmin, '-100999888', ''), false);
+  assert.equal(bot.isAuthorizedTelegramMessage(groupMsgFromAdmin, '-100999888', 'invalid,-100,0'), false);
+  assert.equal(bot.isAuthorizedTelegramMessage(groupMsgFromAdmin, '-100999888', '123456, 555666'), true);
+  assert.equal(bot.isAuthorizedTelegramMessage(groupMsgFromIntruder, '-100999888', '123456, 555666'), false);
+  assert.equal(bot.isAuthorizedTelegramMessage(groupMsgFromBot, '-100999888', '123456, 555666'), false);
+
+  // Chat no privado incluso con chatId positivo exige TELEGRAM_ADMIN_USER_ID
+  assert.equal(bot.isAuthorizedTelegramMessage({ text: '/status', chat: { id: 111222, type: 'group' }, from: { id: 111222 } }, '111222'), false);
+  assert.equal(bot.isAuthorizedTelegramMessage({ text: '/status', chat: { id: 111222, type: 'group' }, from: { id: 111222 } }, '111222', '111222'), true);
+
+  // .env.example documenta TELEGRAM_ADMIN_USER_ID=
+  const envExample = fs.readFileSync(path.join(__dirname, '.env.example'), 'utf8');
+  assert.ok(envExample.includes('TELEGRAM_ADMIN_USER_ID='));
+  assert.equal(envExample.includes('\r'), false);
+});
+
+test('P2-01: createRateLimiter enforces maxEntries cap under IP flood and uses lightweight LRU eviction', () => {
+  const security = require('./backend-security');
+  const limiter = security.createRateLimiter({ windowMs: 60000, max: 2, maxEntries: 3 });
+
+  assert.equal(limiter('ip1', 1000).allowed, true);
+  assert.equal(limiter('ip1', 1001).allowed, true);
+  assert.equal(limiter('ip1', 1002).allowed, false); // ip1 agotado
+  assert.equal(limiter('ip2', 1003).remaining, 1);
+  assert.equal(limiter('ip3', 1004).remaining, 1);
+  assert.equal(limiter.size, 3);
+
+  // Tocar ip1 lo refresca como más reciente en LRU; el más antiguo pasa a ser ip2
+  assert.equal(limiter('ip1', 1005).allowed, false);
+  assert.equal(limiter('ip4', 1006).allowed, true);
+  assert.equal(limiter.size, 3);
+
+  // ip1 debe seguir bloqueado (no expulsado), mientras ip2 fue expulsado y reinicia su bucket
+  assert.equal(limiter('ip1', 1007).allowed, false);
+  assert.equal(limiter('ip2', 1008).remaining, 1);
+
+  // Inundación de 500 IPs distintas nunca supera maxEntries=3
+  for (let i = 0; i < 500; i++) {
+    limiter(`flood-${i}`, 2000 + i);
+    assert.ok(limiter.size <= 3);
+  }
+
+  // Entradas expiradas se purgan al alcanzar cap sin expulsar entradas vigentes cuando hay expiradas
+  const expLimiter = security.createRateLimiter({ windowMs: 1000, max: 2, maxEntries: 3 });
+  expLimiter('old1', 1000); // expira en 2000
+  expLimiter('fresh1', 1600); // expira en 2600
+  expLimiter('fresh2', 1700); // expira en 2700
+  expLimiter('fresh3', 2100); // old1 ya expiró -> purgado sin tocar fresh1/fresh2
+  assert.equal(expLimiter.size, 3);
+  assert.equal(expLimiter('fresh1', 2150).remaining, 0);
+
+  // Tope por defecto (10000) bajo ataque masivo de IPs
+  const defaultLimiter = security.createRateLimiter({ windowMs: 60000, max: 5 });
+  for (let i = 0; i < 10500; i++) {
+    defaultLimiter(`attacker-${i}`, 50000);
+  }
+  assert.equal(defaultLimiter.size, 10000);
+});
+
+test('P1-07, P2-02, P2-03: /health single-flight, NOCASE duplicate check, quota-exhausted lock and Linux rollback on PATCH failure', async () => {
+  const vm = require('node:vm');
+  const security = require('./backend-security');
+  const routes = new Map();
+  const app = {
+    use() {},
+    disable() {},
+    listen() {},
+    post(r, ...h) { for (const k of [r].flat()) routes.set('POST ' + k, h.at(-1)); },
+    patch(r, ...h) { for (const k of [r].flat()) routes.set('PATCH ' + k, h.at(-1)); },
+    get(r, ...h) { for (const k of [r].flat()) routes.set('GET ' + k, h.at(-1)); },
+    delete(r, ...h) { for (const k of [r].flat()) routes.set('DELETE ' + k, h.at(-1)); }
+  };
+
+  const sampleSha512 = '$6$saltsaltsalt$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef012345';
+  const users = [
+    {
+      id: 1,
+      username: 'user_plain',
+      password: 'old-plain-password',
+      hwid: 'HWID_Alpha',
+      alias: 'User Plain',
+      expiration_date: '2099-01-01T00:00:00.000Z',
+      expires_at_ms: Date.parse('2099-01-01T00:00:00.000Z'),
+      max_connections: 1,
+      status: 'active',
+      bytes_used: 0,
+      data_limit_bytes: 0
+    },
+    {
+      id: 2,
+      username: 'user_sha512',
+      password: sampleSha512,
+      hwid: null,
+      alias: 'User SHA',
+      expiration_date: '2099-01-01T00:00:00.000Z',
+      expires_at_ms: Date.parse('2099-01-01T00:00:00.000Z'),
+      max_connections: 1,
+      status: 'active',
+      bytes_used: 0,
+      data_limit_bytes: 0
+    },
+    {
+      id: 3,
+      username: 'user_quota',
+      password: 'quota-password',
+      hwid: null,
+      alias: 'User Quota',
+      expiration_date: '2099-01-01T00:00:00.000Z',
+      expires_at_ms: Date.parse('2099-01-01T00:00:00.000Z'),
+      max_connections: 1,
+      status: 'quota_exhausted',
+      bytes_used: 2048,
+      data_limit_bytes: 1024
+    },
+    {
+      id: 4,
+      username: 'user_revoked',
+      password: 'revoked-password',
+      hwid: null,
+      alias: 'User Revoked',
+      expiration_date: '2020-01-01T00:00:00.000Z',
+      expires_at_ms: Date.parse('2020-01-01T00:00:00.000Z'),
+      max_connections: 1,
+      status: 'revoked',
+      bytes_used: 0,
+      data_limit_bytes: 0
+    },
+    {
+      id: 5,
+      username: 'user_expired',
+      password: 'expired-password',
+      hwid: null,
+      alias: 'User Expired',
+      expiration_date: '2020-01-01T00:00:00.000Z',
+      expires_at_ms: Date.parse('2020-01-01T00:00:00.000Z'),
+      max_connections: 1,
+      status: 'expired',
+      bytes_used: 0,
+      data_limit_bytes: 0
+    }
+  ];
+
+  let failNextUpdate = false;
+  let failChpasswdOnNext = false;
+  let healthPsCalls = 0;
+  let healthIptablesCalls = 0;
+  const commands = [];
+
+  const db = {
+    async query(sql, params = []) {
+      const s = sql.trim();
+      if (s.startsWith('SELECT id, username, password, hwid')) {
+        const t = String(params[0] || '').toLowerCase();
+        const found = users.find((u) => u.username.toLowerCase() === t || (u.hwid && u.hwid.toLowerCase() === t));
+        return { rows: found ? [{ ...found }] : [], rowCount: found ? 1 : 0 };
+      }
+      if (s.startsWith('SELECT id, username, hwid, alias, status')) {
+        const t = String(params[0] || '').toLowerCase();
+        const found = users.find((u) => u.username.toLowerCase() === t || (u.hwid && u.hwid.toLowerCase() === t));
+        return { rows: found ? [{ ...found }] : [], rowCount: found ? 1 : 0 };
+      }
+      if (s.startsWith('SELECT id FROM users WHERE (')) {
+        assert.ok(s.includes('COLLATE NOCASE'), 'Verificación de duplicado en PATCH debe usar COLLATE NOCASE');
+        const [p0, p1, p2, p3, excludeId] = params;
+        const candidates = [p0, p1, p2, p3].filter(Boolean).map((v) => String(v).toLowerCase());
+        const dup = users.filter((u) => u.id !== excludeId && (
+          candidates.includes(u.username.toLowerCase()) ||
+          (u.hwid && candidates.includes(u.hwid.toLowerCase()))
+        ));
+        return { rows: dup.map((d) => ({ id: d.id })), rowCount: dup.length };
+      }
+      if (s.startsWith('UPDATE users SET username = ?')) {
+        if (failNextUpdate) {
+          failNextUpdate = false;
+          throw new Error('SQLITE_IOERR simulated failure');
+        }
+        const [uname, pass, hwid, alias, maxConn, expIso, expMs, status, bytesUsed, limitBytes, id] = params;
+        const u = users.find((x) => x.id === id);
+        Object.assign(u, {
+          username: uname, password: pass, hwid, alias, max_connections: maxConn,
+          expiration_date: expIso, expires_at_ms: expMs, status, bytes_used: bytesUsed, data_limit_bytes: limitBytes
+        });
+        return { rowCount: 1 };
+      }
+      if (s.startsWith("UPDATE users SET status = 'active'")) {
+        const u = users.find((x) => x.id === params[0]);
+        if (u) u.status = 'active';
+        return { rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+  };
+
+  const dependencies = {
+    express: () => app,
+    cors: () => () => {},
+    'node:crypto': require('node:crypto'),
+    './db': db,
+    path: require('node:path'),
+    jsonwebtoken: {},
+    dotenv: { config() {} },
+    './joif': require('./joif'),
+    './account-reconciler': { startReconciler() {} },
+    './backend-security': {
+      ...security,
+      sessionSecret: () => 'test-secret-p2-fixes-'.repeat(2),
+      linuxMutex: security.createLinuxMutex(),
+      async run(file, args, input) {
+        commands.push({ file, args, input });
+        if (file === 'ps') {
+          healthPsCalls++;
+          await new Promise((r) => setTimeout(r, 25));
+          return 'user_plain 101 120 sshd: user_plain@pts/0\n';
+        }
+        if (file === 'iptables') {
+          healthIptablesCalls++;
+          await new Promise((r) => setTimeout(r, 25));
+          return '';
+        }
+        if (file === 'sudo' && args.includes('chpasswd') && failChpasswdOnNext) {
+          failChpasswdOnNext = false;
+          const e = new Error('chpasswd failed');
+          e.exitCode = 1;
+          throw e;
+        }
+        return '';
+      }
+    }
+  };
+  dependencies.express.json = () => () => {};
+  dependencies.express.static = () => () => {};
+
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8'), {
+    require: (n) => dependencies[n],
+    __dirname,
+    process: { platform: 'linux', env: {} },
+    console: { log() {}, error() {} },
+    setTimeout() {}
+  });
+
+  const call = async (key, req = {}) => {
+    const res = { statusCode: 200, status(n) { this.statusCode = n; return this; }, set() { return this; }, json(b) { this.body = b; return this; } };
+    await routes.get(key)({ body: {}, headers: {}, params: {}, ...req }, res);
+    return res;
+  };
+
+  // 1. P2-02: /health single-flight ejecuta 1 sola sonda para 16 peticiones concurrentes
+  const healthResults = await Promise.all([
+    ...Array.from({ length: 8 }, () => call('GET /health')),
+    ...Array.from({ length: 8 }, () => call('GET /api/health'))
+  ]);
+  for (const hr of healthResults) {
+    assert.equal(hr.statusCode, 200);
+    assert.equal(hr.body.online_connections, 1);
+    assert.equal(hr.body.smartdns_ar, true);
+  }
+  assert.equal(healthPsCalls, 1);
+  assert.equal(healthIptablesCalls, 1);
+
+  // 2. P1-07 (Linux VM): /unlock en quota_exhausted devuelve 400 sin tocar Linux; PATCH fecha sin reset/aumento mantiene bloqueo; revoked no desbloquea; expired sí desbloquea
+  commands.length = 0;
+  const unlockQ = await call('POST /api/users/:username/unlock', { params: { username: 'user_quota' } });
+  assert.equal(unlockQ.statusCode, 400);
+  assert.equal(commands.length, 0);
+
+  const patchQuotaDateOnly = await call('PATCH /api/users/:username', { params: { username: 'user_quota' }, body: { add_days: 10 } });
+  assert.equal(patchQuotaDateOnly.statusCode, 200);
+  assert.equal(patchQuotaDateOnly.body.user.status, 'quota_exhausted');
+  assert.ok(!commands.some((c) => c.args.includes('-U')));
+
+  const patchRevoked = await call('PATCH /api/users/:username', { params: { username: 'user_revoked' }, body: { add_days: 10 } });
+  assert.equal(patchRevoked.statusCode, 200);
+  assert.equal(patchRevoked.body.user.status, 'revoked');
+  assert.ok(!commands.some((c) => c.args.includes('-U')));
+
+  const patchExpired = await call('PATCH /api/users/:username', { params: { username: 'user_expired' }, body: { add_days: 10 } });
+  assert.equal(patchExpired.statusCode, 200);
+  assert.equal(patchExpired.body.user.status, 'active');
+  assert.ok(commands.some((c) => c.args.includes('usermod') && c.args.includes('-U') && c.args.includes('user_expired')));
+
+  // 3. P2-03: Duplicado COLLATE NOCASE en PATCH devuelve 409 sin tocar Linux
+  commands.length = 0;
+  const dupNocase = await call('PATCH /api/users/:username', { params: { username: 'user_sha512' }, body: { hwid: 'hwid_alpha' } });
+  assert.equal(dupNocase.statusCode, 409);
+  assert.equal(commands.length, 0);
+
+  // 4. P2-03: Si falla chpasswd tras usermod -l, revierte usermod -l al username original
+  commands.length = 0;
+  failChpasswdOnNext = true;
+  const failChpassRes = await call('PATCH /api/users/:username', { params: { username: 'user_plain' }, body: { hwid: 'HWID_TempFail' } });
+  assert.equal(failChpassRes.statusCode, 500);
+  assert.ok(commands.some((c) => c.args.includes('usermod') && c.args.includes('-l') && c.args[3] === 'HWID_TempFail' && c.args[5] === 'user_plain'));
+  assert.ok(commands.some((c) => c.args.includes('usermod') && c.args.includes('-l') && c.args[3] === 'user_plain' && c.args[5] === 'HWID_TempFail'));
+  assert.equal(users[0].username, 'user_plain');
+
+  // 5. P2-03: Rollback compensatorio completo cuando falla SQLite UPDATE (plaintext + rename + chage)
+  commands.length = 0;
+  failNextUpdate = true;
+  const failSqlPlain = await call('PATCH /api/users/:username', {
+    params: { username: 'user_plain' },
+    body: { hwid: 'HWID_RolledBack', add_days: 5 }
+  });
+  assert.equal(failSqlPlain.statusCode, 500);
+  assert.match(failSqlPlain.body.code, /^ERR-[0-9A-F]{6}$/);
+  assert.ok(commands.some((c) => c.args.includes('usermod') && c.args.includes('-l') && c.args[3] === 'user_plain' && c.args[5] === 'HWID_RolledBack'));
+  assert.ok(commands.some((c) => c.args.includes('chpasswd') && !c.args.includes('-e') && c.input === 'user_plain:old-plain-password\n'));
+  const chageCmds = commands.filter((c) => c.args.includes('chage'));
+  assert.equal(chageCmds.length, 2);
+  assert.equal(chageCmds[1].args[3], security.computeChageDate(users[0].expires_at_ms));
+  assert.equal(users[0].username, 'user_plain');
+
+  // 6. P2-03: Rollback compensatorio restaura clave SHA-512 con chpasswd -e si falla SQLite UPDATE
+  commands.length = 0;
+  failNextUpdate = true;
+  const failSqlSha = await call('PATCH /api/users/:username', {
+    params: { username: 'user_sha512' },
+    body: { password: 'new-temp-password-123' }
+  });
+  assert.equal(failSqlSha.statusCode, 500);
+  assert.ok(commands.some((c) => c.args.includes('chpasswd') && c.args.includes('-e') && c.input === `user_sha512:${sampleSha512}\n`));
+  assert.equal(users[1].password, sampleSha512);
+
+  // 7. P1-07 (UI): public/index.html muestra botón Ampliar / Reset -> openEditModal para quota_exhausted
+  const indexHtml = fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8');
+  assert.ok(indexHtml.includes("u.status === 'quota_exhausted'"));
+  assert.ok(indexHtml.includes('Ampliar / Reset'));
+  assert.equal(indexHtml.includes('\r'), false);
 });
 

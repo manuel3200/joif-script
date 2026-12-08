@@ -465,7 +465,9 @@
                 <button type="button" class="btn btn-ghost btn-sm" onclick="openEditModal(decodeURIComponent('${enc}'))">Editar</button>
                 ${u.status === 'active'
                   ? `<button type="button" class="btn btn-ghost btn-sm" onclick="revokeUser(decodeURIComponent('${enc}'))">Bloquear</button>`
-                  : `<button type="button" class="btn btn-ghost btn-sm" style="color:var(--green)" onclick="unlockUser(decodeURIComponent('${enc}'))">Reactivar</button>`}
+                  : (u.status === 'quota_exhausted'
+                    ? `<button type="button" class="btn btn-ghost btn-sm" style="color:var(--amber)" onclick="openEditModal(decodeURIComponent('${enc}'))">Ampliar / Reset</button>`
+                    : `<button type="button" class="btn btn-ghost btn-sm" style="color:var(--green)" onclick="unlockUser(decodeURIComponent('${enc}'))">Reactivar</button>`)}
                 <button type="button" class="btn btn-danger btn-sm" onclick="removeUser(decodeURIComponent('${enc}'))">Borrar</button>
               </div>
             </td>

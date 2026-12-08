@@ -90,11 +90,156 @@ echo "$user_domain" > /root/.JOIF_domain
 
 echo -e "\n${blue}[4/6] Descargando núcleo JOIF Cloud desde GitHub...${plain}"
 GIT_REPO_URL="${GIT_REPO_URL:-https://github.com/manuel3200/joif-script.git}"
+BACKUP_DIR="${JOIF_BACKUP_DIR:-/root/joif-backups}"
+WAS_PROXY_ACTIVE=0
+if systemctl is-active --quiet joif-proxy 2>/dev/null; then
+    WAS_PROXY_ACTIVE=1
+fi
+for svc in joif joif-proxy; do
+    if systemctl is-active --quiet "$svc" 2>/dev/null; then
+        if ! systemctl stop "$svc" 2>/dev/null; then
+            echo -e "${red}✖ Error: No se pudo detener ${svc} antes de actualizar /root/joif-core.${plain}"
+            exit 1
+        fi
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+            echo -e "${red}✖ Error: ${svc} sigue activo tras intentar detenerlo.${plain}"
+            exit 1
+        fi
+    fi
+done
+
 if [ -d "/root/joif-core/.git" ]; then
-    cd /root/joif-core && git fetch origin main >/dev/null 2>&1 && git reset --hard origin/main >/dev/null 2>&1
+    cd /root/joif-core || { echo -e "${red}✖ Error: No se pudo acceder a /root/joif-core.${plain}"; exit 1; }
+    local_status=""
+    local_diff=""
+    local_status=$(git status --porcelain 2>/dev/null || true)
+    if [ -n "$local_status" ]; then
+        local_diff=$(git diff HEAD 2>/dev/null || true)
+        [ -z "$local_diff" ] && local_diff=$(git diff 2>/dev/null || true)
+        if [ -n "$local_diff" ]; then
+            if ! mkdir -p "$BACKUP_DIR"; then
+                echo -e "${red}✖ Error: No se pudo crear ${BACKUP_DIR} para respaldar cambios locales.${plain}"
+                exit 1
+            fi
+            SETUP_PATCH="${BACKUP_DIR}/pre-setup-$(date +%Y%m%d_%H%M%S).patch"
+            if ! printf '%s\n' "$local_diff" > "$SETUP_PATCH"; then
+                echo -e "${red}✖ Error: No se pudo guardar el respaldo de cambios en ${SETUP_PATCH}.${plain}"
+                exit 1
+            fi
+            chmod 600 "$SETUP_PATCH" 2>/dev/null || true
+            echo -e "  ${yellow}[*] Cambios locales rastreados respaldados en: ${SETUP_PATCH}${plain}"
+        fi
+    fi
+    if ! git fetch origin main >/dev/null 2>&1; then
+        echo -e "${red}✖ Error: Falló 'git fetch origin main' en /root/joif-core.${plain}"
+        exit 1
+    fi
+    if ! git reset --hard origin/main >/dev/null 2>&1; then
+        echo -e "${red}✖ Error: Falló 'git reset --hard origin/main' en /root/joif-core.${plain}"
+        exit 1
+    fi
+elif [ -d "/root/joif-core" ]; then
+    PRE_SETUP_BAK=""
+    HAS_CRITICAL_DATA=0
+    for crit in .env database.sqlite .session-secret; do
+        if [ -e "/root/joif-core/${crit}" ]; then
+            HAS_CRITICAL_DATA=1
+            break
+        fi
+    done
+    if [ "$HAS_CRITICAL_DATA" -eq 1 ]; then
+        PRE_SETUP_BAK="${BACKUP_DIR}/pre-setup-$(date +%Y%m%d_%H%M%S)"
+        if ! mkdir -p "$PRE_SETUP_BAK"; then
+            echo -e "${red}✖ Error: No se pudo crear directorio de respaldo ${PRE_SETUP_BAK}. Abortando sin borrar /root/joif-core.${plain}"
+            exit 1
+        fi
+        chmod 700 "$PRE_SETUP_BAK" 2>/dev/null || true
+        for crit in .env .session-secret; do
+            if [ -f "/root/joif-core/${crit}" ]; then
+                if ! cp -a "/root/joif-core/${crit}" "${PRE_SETUP_BAK}/${crit}"; then
+                    echo -e "${red}✖ Error: Falló el respaldo de ${crit}. Abortando sin borrar /root/joif-core.${plain}"
+                    exit 1
+                fi
+                chmod 600 "${PRE_SETUP_BAK}/${crit}" 2>/dev/null || true
+            fi
+        done
+        if [ -f "/root/joif-core/database.sqlite" ]; then
+            if command -v sqlite3 >/dev/null 2>&1; then
+                if ! sqlite3 /root/joif-core/database.sqlite ".backup '${PRE_SETUP_BAK}/database.sqlite'" 2>/dev/null; then
+                    echo -e "${red}✖ Error: Falló sqlite3 .backup de database.sqlite. Abortando sin borrar /root/joif-core.${plain}"
+                    exit 1
+                fi
+                if [ ! -s "${PRE_SETUP_BAK}/database.sqlite" ]; then
+                    echo -e "${red}✖ Error: El respaldo de database.sqlite quedó vacío. Abortando sin borrar /root/joif-core.${plain}"
+                    exit 1
+                fi
+                DB_CHK=$(sqlite3 "${PRE_SETUP_BAK}/database.sqlite" "PRAGMA integrity_check;" 2>/dev/null | tr -d '\r' || true)
+                if [ "${DB_CHK,,}" != "ok" ]; then
+                    echo -e "${red}✖ Error: El respaldo de database.sqlite falló PRAGMA integrity_check. Abortando sin borrar /root/joif-core.${plain}"
+                    exit 1
+                fi
+            else
+                if ! cp -a /root/joif-core/database.sqlite "${PRE_SETUP_BAK}/database.sqlite"; then
+                    echo -e "${red}✖ Error: Falló la copia de respaldo de database.sqlite. Abortando sin borrar /root/joif-core.${plain}"
+                    exit 1
+                fi
+                for side in database.sqlite-wal database.sqlite-shm; do
+                    if [ -f "/root/joif-core/${side}" ]; then
+                        if ! cp -a "/root/joif-core/${side}" "${PRE_SETUP_BAK}/${side}"; then
+                            echo -e "${red}✖ Error: Falló el respaldo de ${side}. Abortando sin borrar /root/joif-core.${plain}"
+                            exit 1
+                        fi
+                    fi
+                done
+            fi
+            chmod 600 "${PRE_SETUP_BAK}/database.sqlite"* 2>/dev/null || true
+        fi
+        echo -e "  ${yellow}[*] Datos previos de /root/joif-core respaldados en: ${PRE_SETUP_BAK}${plain}"
+    fi
+
+    CLONE_TMP="/root/joif-core.clone.$$"
+    OLD_TMP="/root/joif-core.old.$$"
+    rm -rf "$CLONE_TMP" "$OLD_TMP" 2>/dev/null || true
+    if ! git clone --depth 1 "$GIT_REPO_URL" "$CLONE_TMP" >/dev/null 2>&1; then
+        rm -rf "$CLONE_TMP" 2>/dev/null || true
+        echo -e "${red}✖ Error: Falló git clone desde ${GIT_REPO_URL}. Se conservó /root/joif-core${PRE_SETUP_BAK:+ y el respaldo en ${PRE_SETUP_BAK}}.${plain}"
+        exit 1
+    fi
+    if [ ! -f "${CLONE_TMP}/menu.sh" ]; then
+        rm -rf "$CLONE_TMP" 2>/dev/null || true
+        echo -e "${red}✖ Error: El clonado en ${CLONE_TMP} está incompleto (falta menu.sh). Se conservó /root/joif-core.${plain}"
+        exit 1
+    fi
+    if ! mv /root/joif-core "$OLD_TMP"; then
+        rm -rf "$CLONE_TMP" 2>/dev/null || true
+        echo -e "${red}✖ Error: No se pudo rotar el directorio anterior /root/joif-core.${plain}"
+        exit 1
+    fi
+    if ! mv "$CLONE_TMP" /root/joif-core; then
+        mv "$OLD_TMP" /root/joif-core 2>/dev/null || true
+        rm -rf "$CLONE_TMP" 2>/dev/null || true
+        echo -e "${red}✖ Error: No se pudo activar el nuevo /root/joif-core.${plain}"
+        exit 1
+    fi
+    rm -rf "$OLD_TMP" 2>/dev/null || true
+
+    if [ -n "$PRE_SETUP_BAK" ]; then
+        for crit in .env .session-secret database.sqlite database.sqlite-wal database.sqlite-shm; do
+            if [ -f "${PRE_SETUP_BAK}/${crit}" ]; then
+                if ! cp -a "${PRE_SETUP_BAK}/${crit}" "/root/joif-core/${crit}"; then
+                    echo -e "${red}✖ Error: Falló la restauración de ${crit} desde ${PRE_SETUP_BAK}.${plain}"
+                    exit 1
+                fi
+                chmod 600 "/root/joif-core/${crit}" 2>/dev/null || true
+            fi
+        done
+        echo -e "  ${green}✔${plain} Datos críticos restaurados desde ${PRE_SETUP_BAK}"
+    fi
 else
-    rm -rf /root/joif-core
-    git clone --depth 1 "$GIT_REPO_URL" /root/joif-core >/dev/null 2>&1
+    if ! git clone --depth 1 "$GIT_REPO_URL" /root/joif-core >/dev/null 2>&1; then
+        echo -e "${red}✖ Error: Falló git clone desde ${GIT_REPO_URL}.${plain}"
+        exit 1
+    fi
 fi
 
 if [ ! -f "/root/joif-core/menu.sh" ]; then
@@ -102,9 +247,25 @@ if [ ! -f "/root/joif-core/menu.sh" ]; then
     exit 1
 fi
 
-cd /root/joif-core
-if [ ! -d "node_modules/express" ]; then
-    npm install --omit=dev --no-audit --no-fund >/dev/null 2>&1
+cd /root/joif-core || { echo -e "${red}✖ Error: No se pudo acceder a /root/joif-core.${plain}"; exit 1; }
+NEED_SETUP_NPM=0
+if [ ! -d "node_modules/express" ] || [ ! -d "node_modules/ws" ]; then
+    NEED_SETUP_NPM=1
+elif [ -f "package-lock.json" ] && command -v sha256sum >/dev/null 2>&1; then
+    CUR_LOCK=$(sha256sum package-lock.json 2>/dev/null | awk '{print $1}' || true)
+    OLD_LOCK=$(cat node_modules/.joif-lock.sha256 2>/dev/null || true)
+    [ -n "$CUR_LOCK" ] && [ "$CUR_LOCK" != "$OLD_LOCK" ] && NEED_SETUP_NPM=1
+fi
+if [ "$NEED_SETUP_NPM" -eq 1 ]; then
+    npm_out=""
+    if ! npm_out=$(npm install --omit=dev --no-audit --no-fund 2>&1); then
+        echo -e "${red}✖ Error: Falló 'npm install --omit=dev' en /root/joif-core.${plain}"
+        [ -n "$npm_out" ] && printf '%s\n' "$npm_out" | tail -n 10
+        exit 1
+    fi
+    if [ -f "package-lock.json" ] && [ -d "node_modules" ] && command -v sha256sum >/dev/null 2>&1; then
+        sha256sum package-lock.json | awk '{print $1}' > node_modules/.joif-lock.sha256 2>/dev/null || true
+    fi
 fi
 
 chmod +x /root/joif-core/menu.sh /root/joif-core/update.sh /root/joif-core/limitador.sh 2>/dev/null || true
@@ -162,9 +323,40 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
-systemctl daemon-reload
-systemctl enable joif >/dev/null 2>&1
-systemctl restart joif
+if ! systemctl daemon-reload; then
+    echo -e "${red}✖ Error: Falló 'systemctl daemon-reload'.${plain}"
+    exit 1
+fi
+if ! systemctl enable joif >/dev/null 2>&1; then
+    echo -e "${red}✖ Error: No se pudo habilitar joif.service.${plain}"
+    exit 1
+fi
+if ! systemctl restart joif; then
+    echo -e "${red}✖ Error: Falló el arranque de joif.service.${plain}"
+    journalctl -u joif -n 15 --no-pager 2>/dev/null || true
+    exit 1
+fi
+
+SETUP_API_PORT=$(grep -m1 '^PORT=' /root/joif-core/.env 2>/dev/null | cut -d'=' -f2- | tr -d "\"'\r\n " || true)
+[[ ! "${SETUP_API_PORT:-}" =~ ^[0-9]+$ ]] && SETUP_API_PORT=3000
+JOIF_HEALTH_OK=0
+for _hc in 1 2 3 4 5 6 7 8; do
+    if systemctl is-active --quiet joif 2>/dev/null && curl -fsS --max-time 2 "http://127.0.0.1:${SETUP_API_PORT}/health" >/dev/null 2>&1; then
+        JOIF_HEALTH_OK=1
+        break
+    fi
+    sleep 1
+done
+if [ "$JOIF_HEALTH_OK" -ne 1 ]; then
+    echo -e "${red}✖ Error: joif.service no quedó activo o no respondió /health en 127.0.0.1:${SETUP_API_PORT}.${plain}"
+    journalctl -u joif -n 15 --no-pager 2>/dev/null || true
+    exit 1
+fi
+echo -e "  ${green}✔${plain} joif.service activo y /health OK (127.0.0.1:${SETUP_API_PORT})"
+
+if [ "${WAS_PROXY_ACTIVE:-0}" -eq 1 ]; then
+    systemctl restart joif-proxy 2>/dev/null || echo -e "  ${yellow}⚠ No se pudo reiniciar joif-proxy automáticamente.${plain}"
+fi
 
 # Firewall idempotente y OpenSSH seguro (con validación sshd -t)
 echo -e "\n${blue}[6/6] Aplicando reglas de firewall y configuración segura OpenSSH...${plain}"

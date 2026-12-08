@@ -13,13 +13,46 @@ const API_KEY = (process.env.API_KEY || process.env.NODE_API_SECRET || '').trim(
 const OPERATING_MODE = security.getOperatingMode(process.env);
 const MANAGED_BLOCKED_COMMANDS = new Set(['/demo', '/renovar', '/bloquear', '/desbloquear', '/purgar']);
 
-if (!BOT_TOKEN || !ADMIN_ID) {
-  console.error('[TG-BOT] Faltan TELEGRAM_BOT_TOKEN o TELEGRAM_ADMIN_ID en .env. Bot detenido.');
-  process.exit(1);
-}
-
 const TG_API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 const LOCAL_API = `http://127.0.0.1:${API_PORT}`;
+
+function parseAdminUserIds(rawValue) {
+  const out = new Set();
+  const items = (Array.isArray(rawValue) || rawValue instanceof Set)
+    ? Array.from(rawValue)
+    : String(rawValue ?? '').split(',');
+  for (const item of items) {
+    const clean = String(item ?? '').trim();
+    if (/^[1-9]\d*$/.test(clean)) out.add(clean);
+  }
+  return out;
+}
+
+const ADMIN_USER_IDS = parseAdminUserIds(process.env.TELEGRAM_ADMIN_USER_ID);
+
+function isAuthorizedTelegramMessage(msg, adminChatId, adminUserIds) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (typeof msg.text !== 'string' || !msg.text.trim()) return false;
+  if (!msg.chat || msg.chat.id === undefined || msg.chat.id === null) return false;
+  if (!msg.from || msg.from.id === undefined || msg.from.id === null) return false;
+  if (msg.from.is_bot === true) return false;
+
+  const targetChatId = adminChatId !== undefined && adminChatId !== null ? String(adminChatId).trim() : '';
+  const chatId = String(msg.chat.id).trim();
+  const fromId = String(msg.from.id).trim();
+  if (!targetChatId || !chatId || !fromId) return false;
+  if (!/^-?[1-9]\d*$/.test(targetChatId) || !/^[1-9]\d*$/.test(fromId)) return false;
+  if (chatId !== targetChatId) return false;
+
+  const allowedUsers = parseAdminUserIds(adminUserIds);
+  const isGroupOrNonPrivate = targetChatId.startsWith('-') || msg.chat.type !== 'private';
+  if (isGroupOrNonPrivate) {
+    if (allowedUsers.size === 0) return false;
+    return allowedUsers.has(fromId);
+  }
+
+  return fromId === targetChatId || allowedUsers.has(fromId);
+}
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -209,8 +242,7 @@ async function pollLoop() {
         for (const upd of data.result) {
           offset = upd.update_id + 1;
           const msg = upd.message;
-          if (!msg || !msg.text) continue;
-          if (String(msg.chat?.id) !== String(ADMIN_ID)) continue;
+          if (!isAuthorizedTelegramMessage(msg, ADMIN_ID, ADMIN_USER_IDS)) continue;
           await handleCommand(msg.text);
         }
       } else {
@@ -218,12 +250,31 @@ async function pollLoop() {
         await new Promise((r) => setTimeout(r, delayMs));
       }
     } catch (e) {
+      console.error('[TG-BOT] Error:', e && e.message ? e.message : e);
       await new Promise((r) => setTimeout(r, 5000));
     }
   }
 }
 
-console.log(`[TG-BOT] Iniciado en modo Alfa (${OPERATING_MODE}) para admin ${ADMIN_ID}`);
-sendMsg(`🤖 <b>JOIF Cloud Bot [Alfa] conectado</b> en <code>${escapeHtml(os.hostname())}</code>. Envía /help para ver comandos.`);
-setInterval(checkAlerts, 60000).unref();
-pollLoop();
+if (require.main === module) {
+  if (!BOT_TOKEN || !ADMIN_ID) {
+    console.error('[TG-BOT] Faltan TELEGRAM_BOT_TOKEN o TELEGRAM_ADMIN_ID en .env. Bot detenido.');
+    process.exit(1);
+  }
+  if (ADMIN_ID.startsWith('-') && ADMIN_USER_IDS.size === 0) {
+    console.error('[TG-BOT] TELEGRAM_ADMIN_ID es un grupo/canal y falta TELEGRAM_ADMIN_USER_ID; los comandos entrantes serán rechazados.');
+  }
+  console.log(`[TG-BOT] Iniciado en modo Alfa (${OPERATING_MODE}) para admin ${ADMIN_ID}`);
+  sendMsg(`🤖 <b>JOIF Cloud Bot [Alfa] conectado</b> en <code>${escapeHtml(os.hostname())}</code>. Envía /help para ver comandos.`);
+  setInterval(checkAlerts, 60000).unref();
+  pollLoop();
+}
+
+module.exports = {
+  parseAdminUserIds,
+  isAuthorizedTelegramMessage,
+  escapeHtml,
+  handleCommand,
+  pollLoop,
+  checkAlerts
+};

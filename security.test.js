@@ -858,3 +858,907 @@ test('Git Bash: octal 10# parsing, swapoff verification, autolink MANAGED->STAND
   assert.match(uninstallScript, /ubuntu\|opc\|debian\|admin/);
   assert.match(uninstallScript, /systemctl stop stunnel4/);
 });
+
+test('P1-05 (Git Bash): backup_manager.sh validates integrity/users table before stopping services, preserves WAL on failure, and rolls back if mv fails', t => {
+  const backupScript = fs.readFileSync(path.join(__dirname, 'modules', 'tools', 'backup_manager.sh'), 'utf8');
+  assert.match(backupScript, /PRAGMA integrity_check;/);
+  assert.match(backupScript, /sqlite_master[\s\S]*name='users'/);
+  assert.match(backupScript, /systemctl is-active --quiet joif/);
+  assert.match(backupScript, /\.restore\.tmp/);
+  assert.match(backupScript, /_rollback_restore_db/);
+  assert.ok(backupScript.indexOf('PRAGMA integrity_check;') < backupScript.indexOf('systemctl stop joif'));
+  assert.ok(backupScript.indexOf('PRAGMA integrity_check;') < backupScript.indexOf('-wal'));
+
+  const toPosix = p => p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`);
+
+  // 1. Archivo corrupto -> aborta antes de detener servicios, preserva -wal/-shm y NO anuncia éxito
+  {
+    const dir = fixture(t);
+    const dbDir = path.join(dir, 'core');
+    const bkDir = path.join(dir, 'backups');
+    const callsLog = path.join(dir, 'calls.log');
+    fs.mkdirSync(dbDir, { recursive: true });
+    fs.mkdirSync(bkDir, { recursive: true });
+    const dbFile = path.join(dbDir, 'database.sqlite');
+    const walFile = `${dbFile}-wal`;
+    const shmFile = `${dbFile}-shm`;
+    fs.writeFileSync(dbFile, 'ORIG_DB', 'utf8');
+    fs.writeFileSync(walFile, 'ORIG_WAL', 'utf8');
+    fs.writeFileSync(shmFile, 'ORIG_SHM', 'utf8');
+    fs.writeFileSync(path.join(bkDir, 'corrupt.sqlite'), 'CORRUPT_PAYLOAD', 'utf8');
+
+    const res = runBash(`
+      source ./modules/tools/backup_manager.sh
+      is_managed_mode() { return 1; }
+      pause() { :; }
+      systemctl() { echo "SYSTEMCTL:$*" >> "$CALLS_LOG"; return 0; }
+      sqlite3() {
+        local arg2="\${2:-}"
+        if [[ "$arg2" == *"PRAGMA integrity_check"* ]]; then
+          echo "database disk image is malformed"
+          return 1
+        fi
+        return 0
+      }
+      rc=0
+      restaurar_backup <<< $'1\\ns\\n' || rc=$?
+      echo "RC=$rc"
+    `, {
+      JOIF_DB: toPosix(dbFile),
+      JOIF_BACKUP_DIR: toPosix(bkDir),
+      CALLS_LOG: toPosix(callsLog)
+    });
+
+    assert.match(res, /RC=1/);
+    assert.equal(res.includes('restaurada con éxito'), false);
+    assert.match(res, /✖/);
+    assert.equal(fs.existsSync(callsLog), false, 'No debe detener ni tocar servicios ante backup corrupto');
+    assert.equal(fs.readFileSync(walFile, 'utf8'), 'ORIG_WAL');
+    assert.equal(fs.readFileSync(shmFile, 'utf8'), 'ORIG_SHM');
+    assert.equal(fs.readFileSync(dbFile, 'utf8'), 'ORIG_DB');
+  }
+
+  // 2. Archivo vacío o sin tabla users -> aborta sin borrar WAL ni reportar éxito
+  {
+    const dir = fixture(t);
+    const dbDir = path.join(dir, 'core');
+    const bkDir = path.join(dir, 'backups');
+    fs.mkdirSync(dbDir, { recursive: true });
+    fs.mkdirSync(bkDir, { recursive: true });
+    const dbFile = path.join(dbDir, 'database.sqlite');
+    const walFile = `${dbFile}-wal`;
+    fs.writeFileSync(dbFile, 'ORIG_DB', 'utf8');
+    fs.writeFileSync(walFile, 'ORIG_WAL', 'utf8');
+    fs.writeFileSync(path.join(bkDir, 'empty.sqlite'), '', 'utf8');
+
+    const resEmpty = runBash(`
+      source ./modules/tools/backup_manager.sh
+      is_managed_mode() { return 1; }
+      pause() { :; }
+      systemctl() { echo "STOP_CALLED"; return 0; }
+      rc=0
+      restaurar_backup <<< $'1\\ns\\n' || rc=$?
+      echo "RC=$rc"
+    `, {
+      JOIF_DB: toPosix(dbFile),
+      JOIF_BACKUP_DIR: toPosix(bkDir)
+    });
+    assert.match(resEmpty, /RC=1/);
+    assert.equal(resEmpty.includes('STOP_CALLED'), false);
+    assert.equal(resEmpty.includes('restaurada con éxito'), false);
+    assert.equal(fs.readFileSync(walFile, 'utf8'), 'ORIG_WAL');
+
+    fs.writeFileSync(path.join(bkDir, 'empty.sqlite'), 'SQLITE_NO_USERS_TABLE', 'utf8');
+    const resNoUsers = runBash(`
+      source ./modules/tools/backup_manager.sh
+      is_managed_mode() { return 1; }
+      pause() { :; }
+      systemctl() { echo "STOP_CALLED"; return 0; }
+      sqlite3() {
+        if [[ "\${2:-}" == *"PRAGMA integrity_check"* ]]; then echo "ok"; return 0; fi
+        if [[ "\${2:-}" == *"sqlite_master"* ]]; then echo ""; return 0; fi
+        return 0
+      }
+      rc=0
+      restaurar_backup <<< $'1\\ns\\n' || rc=$?
+      echo "RC=$rc"
+    `, {
+      JOIF_DB: toPosix(dbFile),
+      JOIF_BACKUP_DIR: toPosix(bkDir)
+    });
+    assert.match(resNoUsers, /RC=1/);
+    assert.equal(resNoUsers.includes('STOP_CALLED'), false);
+    assert.equal(resNoUsers.includes('restaurada con éxito'), false);
+    assert.equal(fs.readFileSync(walFile, 'utf8'), 'ORIG_WAL');
+  }
+
+  // 3. Fallo al ejecutar mv final -> restaura rollback previo, reinicia servicios, devuelve 1 y NO reporta éxito
+  {
+    const dir = fixture(t);
+    const dbDir = path.join(dir, 'core');
+    const bkDir = path.join(dir, 'backups');
+    const callsLog = path.join(dir, 'calls.log');
+    fs.mkdirSync(dbDir, { recursive: true });
+    fs.mkdirSync(bkDir, { recursive: true });
+    const dbFile = path.join(dbDir, 'database.sqlite');
+    const walFile = `${dbFile}-wal`;
+    fs.writeFileSync(dbFile, 'ORIGINAL_ACTIVE_DB', 'utf8');
+    fs.writeFileSync(walFile, 'OLD_WAL', 'utf8');
+    fs.writeFileSync(path.join(bkDir, 'good.sqlite'), 'NEW_BACKUP_DB', 'utf8');
+
+    const resMvFail = runBash(`
+      source ./modules/tools/backup_manager.sh
+      is_managed_mode() { return 1; }
+      pause() { :; }
+      systemctl() {
+        echo "SYSTEMCTL:$*" >> "$CALLS_LOG"
+        if [ "$1" = "is-active" ]; then
+          if [ "$3" = "joif" ] && grep -q "SYSTEMCTL:stop joif" "$CALLS_LOG" 2>/dev/null; then return 1; fi
+          return 0
+        fi
+        return 0
+      }
+      sqlite3() {
+        local db="$1" sql="$2"
+        if [[ "$sql" == *"PRAGMA integrity_check"* ]]; then echo "ok"; return 0; fi
+        if [[ "$sql" == *"sqlite_master"* ]]; then echo "users"; return 0; fi
+        if [[ "$sql" == .backup* ]]; then
+          local dest
+          dest=$(printf '%s' "$sql" | sed "s/^\\.backup '//; s/'$//")
+          cp -f "$db" "$dest"
+          return 0
+        fi
+        return 0
+      }
+      mv() { return 1; }
+      rc=0
+      restaurar_backup <<< $'1\\ns\\n' || rc=$?
+      echo "RC=$rc"
+    `, {
+      JOIF_DB: toPosix(dbFile),
+      JOIF_BACKUP_DIR: toPosix(bkDir),
+      CALLS_LOG: toPosix(callsLog)
+    });
+
+    assert.match(resMvFail, /RC=1/);
+    assert.match(resMvFail, /✖/);
+    assert.equal(resMvFail.includes('restaurada con éxito'), false);
+    assert.equal(fs.readFileSync(dbFile, 'utf8'), 'ORIGINAL_ACTIVE_DB', 'Debe restaurar el rollback previo ante fallo de mv');
+    assert.equal(fs.existsSync(`${dbFile}.restore.tmp`), false, 'Debe limpiar archivo temporal .restore.tmp');
+    const calls = fs.readFileSync(callsLog, 'utf8');
+    assert.match(calls, /SYSTEMCTL:restart joif/);
+    assert.match(calls, /SYSTEMCTL:restart joif-proxy/);
+    assert.match(calls, /SYSTEMCTL:restart joif-limitador/);
+  }
+});
+
+test('P1-05 (Git Bash): uninstall.sh aborts with exit 1 before purging users or deleting joif-core when backup fails or is corrupt', t => {
+  const uninstallScript = fs.readFileSync(path.join(__dirname, 'modules', 'system', 'uninstall.sh'), 'utf8');
+  assert.match(uninstallScript, /BACKUP_OK=0/);
+  assert.match(uninstallScript, /PRAGMA integrity_check;/);
+  assert.ok(uninstallScript.indexOf('exit 1') > uninstallScript.indexOf('BACKUP_OK'));
+  assert.ok(uninstallScript.indexOf('exit 1') < uninstallScript.indexOf('userdel -f'));
+  assert.ok(uninstallScript.indexOf('exit 1') < uninstallScript.indexOf('rm -rf /root/joif-core'));
+
+  const toPosix = p => p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`);
+
+  const runUninstallCase = (sqliteStubBody) => {
+    const dir = fixture(t);
+    const joifDir = path.join(dir, 'joif-core');
+    const rootDir = path.join(dir, 'root');
+    const etcDir = path.join(dir, 'etc');
+    const binDir = path.join(dir, 'bin');
+    const callsLog = path.join(dir, 'calls.log');
+    fs.mkdirSync(path.join(joifDir, 'core'), { recursive: true });
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.mkdirSync(path.join(etcDir, 'systemd', 'system'), { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+
+    const dbFile = path.join(joifDir, 'database.sqlite');
+    const svcFile = path.join(etcDir, 'systemd', 'system', 'joif.service');
+    fs.writeFileSync(dbFile, 'IMPORTANT_SQLITE_DATA', 'utf8');
+    fs.writeFileSync(svcFile, '[Unit]\nDescription=JOIF\n', 'utf8');
+    fs.copyFileSync(path.join(__dirname, 'core', 'utils.sh'), path.join(joifDir, 'core', 'utils.sh'));
+
+    const patchedUninstall = uninstallScript
+      .replaceAll('/root/joif-core', toPosix(joifDir))
+      .replaceAll('/root/joif-users-backup-', `${toPosix(rootDir)}/joif-users-backup-`)
+      .replaceAll('/etc/systemd/system', toPosix(path.join(etcDir, 'systemd', 'system')))
+      .replaceAll('/etc/stunnel/stunnel.conf', toPosix(path.join(etcDir, 'stunnel.conf')))
+      .replaceAll('/etc/joif-', `${toPosix(etcDir)}/joif-`)
+      .replaceAll('/etc/sysctl.d/', `${toPosix(etcDir)}/sysctl.d/`)
+      .replaceAll('/etc/modules-load.d/', `${toPosix(etcDir)}/modules-load.d/`)
+      .replaceAll('/etc/security/limits.d/', `${toPosix(etcDir)}/limits.d/`)
+      .replaceAll('/etc/ssh/sshd_config.d/', `${toPosix(etcDir)}/sshd_config.d/`)
+      .replaceAll('/var/log/', `${toPosix(dir)}/var_log/`)
+      .replaceAll('/run/', `${toPosix(dir)}/run/`)
+      .replaceAll('/usr/local/bin/', `${toPosix(dir)}/ulbin/`)
+      .replaceAll('/usr/bin/', `${toPosix(dir)}/ubin/`)
+      .replaceAll('/bin/menu', toPosix(path.join(dir, 'bin_menu')))
+      .replaceAll('/bin/JOIF-badvpn', toPosix(path.join(dir, 'bin_badvpn')))
+      .replaceAll('/root/.bashrc', toPosix(path.join(rootDir, '.bashrc')))
+      .replaceAll('/root/.JOIF_', `${toPosix(rootDir)}/.JOIF_`)
+      .replaceAll('/tmp/core.zip', toPosix(path.join(dir, 'core.zip')));
+
+    const uninstallCopy = path.join(dir, 'uninstall.sh');
+    fs.writeFileSync(uninstallCopy, patchedUninstall, 'utf8');
+
+    const writeStub = (name, body) => fs.writeFileSync(path.join(binDir, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+    writeStub('clear', 'exit 0');
+    writeStub('sleep', 'exit 0');
+    writeStub('systemctl', `echo "SYSTEMCTL:$*" >> "${toPosix(callsLog)}"\nexit 0`);
+    writeStub('userdel', `echo "USERDEL:$*" >> "${toPosix(callsLog)}"\nexit 0`);
+    writeStub('sqlite3', sqliteStubBody);
+
+    let exitCode = 0;
+    let out = '';
+    try {
+      out = execFileSync(
+        resolveBashBin(),
+        ['-c', 'export PATH="$1:$PATH"; "$2" <<< $\'s\\ns\\ns\\n\'', '_', toPosix(binDir), toPosix(uninstallCopy)],
+        { cwd: dir, env: { ...process.env }, encoding: 'utf8' }
+      );
+    } catch (e) {
+      exitCode = e.status ?? 1;
+      out = `${e.stdout || ''}\n${e.stderr || ''}`;
+    }
+    return { exitCode, out, dbFile, svcFile, callsLog, rootDir };
+  };
+
+  // Caso A: sqlite3 .backup falla con exit 1
+  const failCase = runUninstallCase('if [[ "$*" == *".backup"* ]]; then exit 1; fi\nexit 0');
+  assert.equal(failCase.exitCode, 1);
+  assert.match(failCase.out, /Desinstalación abortada/);
+  assert.equal(fs.readFileSync(failCase.dbFile, 'utf8'), 'IMPORTANT_SQLITE_DATA');
+  assert.equal(fs.existsSync(failCase.svcFile), true, 'No debe borrar .service si aborta respaldo');
+  assert.equal(fs.readFileSync(failCase.callsLog, 'utf8').includes('USERDEL:'), false);
+
+  // Caso B: archivo de respaldo queda inválido en PRAGMA integrity_check
+  const corruptCase = runUninstallCase(`
+    if [[ "$2" == .backup* ]]; then
+      dest=$(printf '%s' "$2" | sed "s/^\\.backup '//; s/'$//")
+      printf 'CORRUPT' > "$dest"
+      exit 0
+    fi
+    if [[ "$2" == *"PRAGMA integrity_check"* ]]; then
+      echo "Error: database disk image is malformed"
+      exit 0
+    fi
+    exit 0
+  `);
+  assert.equal(corruptCase.exitCode, 1);
+  assert.match(corruptCase.out, /Desinstalación abortada/);
+  assert.equal(fs.readFileSync(corruptCase.dbFile, 'utf8'), 'IMPORTANT_SQLITE_DATA');
+  assert.equal(fs.readFileSync(corruptCase.callsLog, 'utf8').includes('USERDEL:'), false);
+  assert.equal(fs.readdirSync(corruptCase.rootDir).filter(f => f.endsWith('.sqlite')).length, 0);
+});
+
+test('P1-04 & P2-04 (Git Bash): update.sh saves chmod 600 .patch and prints exact path before git reset --hard', t => {
+  const updateScript = fs.readFileSync(path.join(__dirname, 'update.sh'), 'utf8');
+  assert.match(updateScript, /git status --porcelain/);
+  assert.match(updateScript, /git diff/);
+  assert.match(updateScript, /pre-update-\$\(date \+%Y%m%d_%H%M%S\)\.patch/);
+  assert.match(updateScript, /chmod 600 "\$patch_file"/);
+
+  const toPosix = p => p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`);
+  const dir = fixture(t);
+  const bareDir = path.join(dir, 'origin.git');
+  const seedDir = path.join(dir, 'seed');
+  const repoDir = path.join(dir, 'joif-core');
+  const backupDir = path.join(dir, 'backups');
+  const etcDir = path.join(dir, 'etc');
+  const binDir = path.join(dir, 'bin');
+
+  fs.mkdirSync(seedDir, { recursive: true });
+  fs.mkdirSync(backupDir, { recursive: true });
+  fs.mkdirSync(etcDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  // Crear repositorio git real local con rama main y modificación local rastreada
+  runBash(`
+    set -e
+    git init --bare -b main "$BARE_DIR" >/dev/null 2>&1 || { git init --bare "$BARE_DIR" && git -C "$BARE_DIR" symbolic-ref HEAD refs/heads/main; }
+    git clone "$BARE_DIR" "$SEED_DIR" >/dev/null 2>&1
+    cd "$SEED_DIR"
+    git checkout -B main >/dev/null 2>&1
+    git config user.email "test@joif.local"
+    git config user.name "Test"
+    mkdir -p core modules/system modules/network node_modules/ws
+    printf '#!/bin/bash\\necho v1\\n' > menu.sh
+    printf '#!/bin/bash\\n' > limitador.sh
+    printf '#!/bin/bash\\n' > core/utils.sh
+    printf '#!/bin/bash\\n' > modules/system/network_tuning.sh
+    printf '#!/bin/bash\\n' > modules/system/swap_manager.sh
+    printf '#!/bin/bash\\n' > modules/network/smartdns_client.sh
+    printf '#!/bin/bash\\n' > modules/network/firewall_manager.sh
+    printf '{"lockfileVersion":3}\\n' > package-lock.json
+    git add -A
+    git commit -m "initial" >/dev/null 2>&1
+    git push -u origin main >/dev/null 2>&1
+    git clone -b main "$BARE_DIR" "$REPO_DIR" >/dev/null 2>&1
+    mkdir -p "$REPO_DIR/node_modules/ws"
+    printf '#!/bin/bash\\necho local_custom_patch\\n' >> "$REPO_DIR/menu.sh"
+  `, {
+    BARE_DIR: toPosix(bareDir),
+    SEED_DIR: toPosix(seedDir),
+    REPO_DIR: toPosix(repoDir)
+  });
+
+  const meminfoFile = path.join(dir, 'meminfo');
+  fs.writeFileSync(meminfoFile, 'MemTotal:        2048000 kB\n', 'utf8');
+  fs.mkdirSync(path.join(dir, 'ulbin'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'ubin'), { recursive: true });
+
+  const patchedUpdate = updateScript
+    .replaceAll('/root/joif-core', toPosix(repoDir))
+    .replaceAll('/etc/systemd/system/joif-proxy.service', toPosix(path.join(etcDir, 'joif-proxy.service')))
+    .replaceAll('/etc/systemd/system/joif.service', toPosix(path.join(etcDir, 'joif.service')))
+    .replaceAll('/etc/systemd/system/joif-api.service', toPosix(path.join(etcDir, 'joif-api.service')))
+    .replaceAll('/etc/ssh/sshd_config.d', toPosix(path.join(etcDir, 'sshd_config.d')))
+    .replaceAll('/run/sshd', toPosix(path.join(dir, 'run_sshd')))
+    .replaceAll('/etc/security/limits.d', toPosix(path.join(etcDir, 'limits.d')))
+    .replaceAll('/etc/sysctl.d/99-vpn-tuning.conf', toPosix(path.join(etcDir, '99-vpn-tuning.conf')))
+    .replaceAll('/proc/meminfo', toPosix(meminfoFile))
+    .replaceAll('/usr/local/bin/', `${toPosix(path.join(dir, 'ulbin'))}/`)
+    .replaceAll('/usr/bin/', `${toPosix(path.join(dir, 'ubin'))}/`)
+    .replaceAll('/bin/menu', toPosix(path.join(dir, 'bin_menu')))
+    .replaceAll('/root/.bashrc', toPosix(path.join(dir, 'bashrc')));
+
+  const updateCopy = path.join(repoDir, 'update.sh');
+  fs.writeFileSync(updateCopy, patchedUpdate, 'utf8');
+
+  const writeStub = (name, body) => fs.writeFileSync(path.join(binDir, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+  writeStub('clear', 'exit 0');
+  writeStub('systemctl', 'exit 0');
+  writeStub('sshd', 'exit 0');
+  writeStub('getent', 'exit 0');
+  writeStub('groupadd', 'exit 0');
+  writeStub('npm', 'exit 0');
+
+  const out = execFileSync(
+    resolveBashBin(),
+    ['-c', 'export PATH="$1:$PATH"; "$2"', '_', toPosix(binDir), toPosix(updateCopy)],
+    {
+      cwd: dir,
+      env: { ...process.env, JOIF_BACKUP_DIR: toPosix(backupDir) },
+      encoding: 'utf8'
+    }
+  );
+
+  const patches = fs.readdirSync(backupDir).filter(f => /^pre-update-\d{8}_\d{6}\.patch$/.test(f));
+  assert.equal(patches.length, 1, 'Debe crear exactamente un .patch en JOIF_BACKUP_DIR');
+  const patchPath = path.join(backupDir, patches[0]);
+  const patchText = fs.readFileSync(patchPath, 'utf8');
+  assert.match(patchText, /local_custom_patch/);
+  assert.ok(out.includes(toPosix(patchPath)), 'Debe imprimir la ruta exacta del .patch antes de resetear');
+  assert.equal(fs.readFileSync(path.join(repoDir, 'menu.sh'), 'utf8').includes('local_custom_patch'), false, 'Tras reset --hard origin/main vuelve al remoto');
+});
+
+test('P1-04 & P2-04 (Git Bash): setup preserves .env, database.sqlite and .session-secret without .git, stops services, backs up local git patch and verifies /health', t => {
+  const setupScript = fs.readFileSync(path.join(__dirname, 'setup'), 'utf8');
+  assert.equal(/rm\s+-rf\s+\/root\/joif-core(?![.\w])/.test(setupScript), false, 'setup no debe ejecutar rm -rf /root/joif-core destructivo');
+  assert.match(setupScript, /pre-setup-\$\(date \+%Y%m%d_%H%M%S\)/);
+  assert.match(setupScript, /sqlite3 \/root\/joif-core\/database\.sqlite "\.backup/);
+  assert.match(setupScript, /for svc in joif joif-proxy; do[\s\S]*systemctl stop "\$svc"/);
+  assert.match(setupScript, /npm install --omit=dev/);
+  assert.match(setupScript, /\/health/);
+
+  const toPosix = p => p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`);
+
+  const buildSetupHarness = (opts = {}) => {
+    const dir = fixture(t);
+    const bareDir = path.join(dir, 'origin.git');
+    const seedDir = path.join(dir, 'seed');
+    const joifDir = path.join(dir, 'joif-core');
+    const backupDir = path.join(dir, 'backups');
+    const etcDir = path.join(dir, 'etc');
+    const rootDir = path.join(dir, 'root');
+    const binDir = path.join(dir, 'bin');
+    const callsLog = path.join(dir, 'calls.log');
+
+    fs.mkdirSync(seedDir, { recursive: true });
+    fs.mkdirSync(backupDir, { recursive: true });
+    fs.mkdirSync(path.join(etcDir, 'systemd', 'system'), { recursive: true });
+    fs.mkdirSync(path.join(etcDir, 'ssh', 'sshd_config.d'), { recursive: true });
+    fs.mkdirSync(path.join(etcDir, 'security', 'limits.d'), { recursive: true });
+    fs.mkdirSync(path.join(etcDir, 'needrestart'), { recursive: true });
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(path.join(dir, 'ulbin'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'ubin'), { recursive: true });
+
+    fs.writeFileSync(path.join(etcDir, 'os-release'), 'PRETTY_NAME="Ubuntu 24.04 LTS"\n', 'utf8');
+    fs.writeFileSync(path.join(etcDir, 'shells'), '/bin/sh\n/bin/bash\n', 'utf8');
+
+    runBash(`
+      set -e
+      git init --bare -b main "$BARE_DIR" >/dev/null 2>&1 || { git init --bare "$BARE_DIR" && git -C "$BARE_DIR" symbolic-ref HEAD refs/heads/main; }
+      git clone "$BARE_DIR" "$SEED_DIR" >/dev/null 2>&1
+      cd "$SEED_DIR"
+      git checkout -B main >/dev/null 2>&1
+      git config user.email "test@joif.local"
+      git config user.name "Test"
+      mkdir -p core modules/network modules/system
+      printf '#!/bin/bash\\necho menu_remote\\n' > menu.sh
+      printf '#!/bin/bash\\n' > update.sh
+      printf '#!/bin/bash\\n' > limitador.sh
+      printf '#!/bin/bash\\n' > modules/network/firewall_manager.sh
+      printf '#!/bin/bash\\n' > modules/network/smartdns_client.sh
+      printf '#!/bin/bash\\n' > modules/system/network_tuning.sh
+      printf '{"lockfileVersion":3}\\n' > package-lock.json
+      git add -A
+      git commit -m "initial" >/dev/null 2>&1
+      git push -u origin main >/dev/null 2>&1
+    `, { BARE_DIR: toPosix(bareDir), SEED_DIR: toPosix(seedDir) });
+    fs.copyFileSync(path.join(__dirname, 'core', 'utils.sh'), path.join(seedDir, 'core', 'utils.sh'));
+    runBash(`
+      cd "$SEED_DIR"
+      git add core/utils.sh
+      git commit -m "add utils" >/dev/null 2>&1
+      git push origin main >/dev/null 2>&1
+    `, { SEED_DIR: toPosix(seedDir) });
+
+    let patchedSetup = setupScript
+      .replaceAll('/root/joif-core', toPosix(joifDir))
+      .replaceAll('/root/joif-backups', toPosix(backupDir))
+      .replaceAll('/root/.JOIF_domain', toPosix(path.join(rootDir, '.JOIF_domain')))
+      .replaceAll('/root/.bashrc', toPosix(path.join(rootDir, '.bashrc')))
+      .replaceAll('/etc/os-release', toPosix(path.join(etcDir, 'os-release')))
+      .replaceAll('/etc/needrestart/needrestart.conf', toPosix(path.join(etcDir, 'needrestart', 'needrestart.conf')))
+      .replaceAll('/etc/systemd/system', toPosix(path.join(etcDir, 'systemd', 'system')))
+      .replaceAll('/etc/ssh/sshd_config.d', toPosix(path.join(etcDir, 'ssh', 'sshd_config.d')))
+      .replaceAll('/etc/security/limits.d', toPosix(path.join(etcDir, 'security', 'limits.d')))
+      .replaceAll('/etc/shells', toPosix(path.join(etcDir, 'shells')))
+      .replaceAll('/run/sshd', toPosix(path.join(dir, 'run_sshd')))
+      .replaceAll('/usr/local/bin/', `${toPosix(path.join(dir, 'ulbin'))}/`)
+      .replaceAll('/usr/bin/', `${toPosix(path.join(dir, 'ubin'))}/`)
+      .replaceAll('/bin/menu', toPosix(path.join(dir, 'bin_menu')));
+
+    const setupCopy = path.join(dir, 'setup');
+    fs.writeFileSync(setupCopy, patchedSetup, 'utf8');
+
+    const writeStub = (name, body) => fs.writeFileSync(path.join(binDir, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+    writeStub('id', 'if [ "$1" = "-u" ]; then echo 0; else /usr/bin/id "$@"; fi');
+    writeStub('clear', 'exit 0');
+    writeStub('sleep', 'exit 0');
+    writeStub('apt-get', 'exit 0');
+    writeStub('lscpu', 'echo "Model name: Test CPU"');
+    writeStub('pkill', 'exit 0');
+    writeStub('getent', 'exit 0');
+    writeStub('groupadd', 'exit 0');
+    writeStub('iptables', 'exit 0');
+    writeStub('ip6tables', 'exit 1');
+    writeStub('ufw', 'exit 0');
+    writeStub('sshd', 'exit 0');
+    writeStub('journalctl', 'exit 0');
+    writeStub('curl', opts.failHealth
+      ? 'if [[ "$*" == *"/health"* ]]; then exit 7; fi\necho "127.0.0.1"'
+      : 'if [[ "$*" == *"/health"* ]]; then echo "{\\"ok\\":true}"; exit 0; fi\necho "127.0.0.1"'
+    );
+    writeStub('npm', opts.failNpm
+      ? `echo "NPM:$*" >> "${toPosix(callsLog)}"\nexit 1`
+      : `echo "NPM:$*" >> "${toPosix(callsLog)}"\nmkdir -p node_modules/express node_modules/ws\nexit 0`
+    );
+    writeStub('systemctl', `
+      echo "SYSTEMCTL:$*" >> "${toPosix(callsLog)}"
+      state_dir="${toPosix(path.join(dir, 'svc_state'))}"
+      mkdir -p "$state_dir"
+      if [ "$1" = "stop" ]; then
+        rm -f "$state_dir/$2"
+        exit 0
+      fi
+      if [ "$1" = "restart" ] || [ "$1" = "start" ]; then
+        touch "$state_dir/$2"
+        exit 0
+      fi
+      if [ "$1" = "is-active" ]; then
+        svc="\${@: -1}"
+        if [ -f "$state_dir/$svc" ]; then exit 0; fi
+        # Activos inicialmente antes de detener joif / joif-proxy
+        if [ "$svc" = "joif" ] || [ "$svc" = "joif-proxy" ]; then
+          if ! grep -q "SYSTEMCTL:stop $svc" "${toPosix(callsLog)}" 2>/dev/null; then exit 0; fi
+        fi
+        exit 1
+      fi
+      exit 0
+    `);
+    writeStub('sqlite3', `
+      echo "SQLITE:$*" >> "${toPosix(callsLog)}"
+      if [[ "$2" == .backup* ]]; then
+        dest=$(printf '%s' "$2" | sed "s/^\\.backup '//; s/'$//")
+        cp -f "$1" "$dest"
+        exit 0
+      fi
+      if [[ "$2" == *"PRAGMA integrity_check"* ]]; then echo "ok"; exit 0; fi
+      exit 0
+    `);
+
+    return { dir, bareDir, joifDir, backupDir, callsLog, setupCopy, binDir };
+  };
+
+  // Caso 1: /root/joif-core existe SIN .git con .env, database.sqlite y .session-secret -> respalda y restaura
+  {
+    const h = buildSetupHarness();
+    fs.mkdirSync(h.joifDir, { recursive: true });
+    fs.writeFileSync(path.join(h.joifDir, '.env'), 'PORT=3000\nAPI_KEY=preserved-api-key-999\n', 'utf8');
+    fs.writeFileSync(path.join(h.joifDir, 'database.sqlite'), 'PRESERVED_SQLITE_BYTES', 'utf8');
+    fs.writeFileSync(path.join(h.joifDir, '.session-secret'), 'preserved-session-secret-999', 'utf8');
+
+    const out = execFileSync(
+      resolveBashBin(),
+      ['-c', 'export PATH="$1:$PATH"; "$2" <<< $\'\\n\\n\\n\'', '_', toPosix(h.binDir), toPosix(h.setupCopy)],
+      {
+        cwd: h.dir,
+        env: {
+          ...process.env,
+          GIT_REPO_URL: `file://${toPosix(h.bareDir)}`,
+          JOIF_BACKUP_DIR: toPosix(h.backupDir),
+          JOIF_DIR: toPosix(h.joifDir),
+          JOIF_ENV: toPosix(path.join(h.joifDir, '.env'))
+        },
+        encoding: 'utf8'
+      }
+    );
+
+    assert.match(out, /joif\.service activo y \/health OK/);
+    assert.equal(fs.existsSync(path.join(h.joifDir, '.git')), true);
+    assert.equal(fs.readFileSync(path.join(h.joifDir, '.env'), 'utf8'), 'PORT=3000\nAPI_KEY=preserved-api-key-999\n');
+    assert.equal(fs.readFileSync(path.join(h.joifDir, 'database.sqlite'), 'utf8'), 'PRESERVED_SQLITE_BYTES');
+    assert.equal(fs.readFileSync(path.join(h.joifDir, '.session-secret'), 'utf8'), 'preserved-session-secret-999');
+
+    const bakFolders = fs.readdirSync(h.backupDir).filter(f => /^pre-setup-\d{8}_\d{6}$/.test(f));
+    assert.equal(bakFolders.length, 1);
+    const bakDir = path.join(h.backupDir, bakFolders[0]);
+    assert.equal(fs.readFileSync(path.join(bakDir, '.env'), 'utf8'), 'PORT=3000\nAPI_KEY=preserved-api-key-999\n');
+    assert.equal(fs.readFileSync(path.join(bakDir, 'database.sqlite'), 'utf8'), 'PRESERVED_SQLITE_BYTES');
+    assert.equal(fs.readFileSync(path.join(bakDir, '.session-secret'), 'utf8'), 'preserved-session-secret-999');
+
+    const calls = fs.readFileSync(h.callsLog, 'utf8');
+    assert.match(calls, /SYSTEMCTL:stop joif/);
+    assert.match(calls, /SYSTEMCTL:stop joif-proxy/);
+    assert.match(calls, /SQLITE:.*\.backup/);
+    assert.match(calls, /NPM:install --omit=dev/);
+  }
+
+  // Caso 2: Si falla git clone con carpeta previa sin .git -> aborta conservando originales y backup
+  {
+    const h = buildSetupHarness();
+    fs.mkdirSync(h.joifDir, { recursive: true });
+    fs.writeFileSync(path.join(h.joifDir, '.env'), 'PORT=3000\nAPI_KEY=keep-on-clone-fail\n', 'utf8');
+    fs.writeFileSync(path.join(h.joifDir, 'database.sqlite'), 'KEEP_DB_ON_FAIL', 'utf8');
+
+    let rc = 0;
+    try {
+      execFileSync(
+        resolveBashBin(),
+        ['-c', 'export PATH="$1:$PATH"; "$2" <<< $\'\\n\\n\\n\'', '_', toPosix(h.binDir), toPosix(h.setupCopy)],
+        {
+          cwd: h.dir,
+          env: {
+            ...process.env,
+            GIT_REPO_URL: `file://${toPosix(path.join(h.dir, 'missing-repo.git'))}`,
+            JOIF_BACKUP_DIR: toPosix(h.backupDir)
+          },
+          encoding: 'utf8'
+        }
+      );
+    } catch (e) {
+      rc = e.status ?? 1;
+    }
+    assert.equal(rc, 1);
+    assert.equal(fs.readFileSync(path.join(h.joifDir, '.env'), 'utf8'), 'PORT=3000\nAPI_KEY=keep-on-clone-fail\n');
+    assert.equal(fs.readFileSync(path.join(h.joifDir, 'database.sqlite'), 'utf8'), 'KEEP_DB_ON_FAIL');
+  }
+
+  // Caso 3: Si /health falla tras arrancar joif -> setup aborta con exit 1
+  {
+    const h = buildSetupHarness({ failHealth: true });
+    let rc = 0;
+    try {
+      execFileSync(
+        resolveBashBin(),
+        ['-c', 'export PATH="$1:$PATH"; "$2" <<< $\'\\n\\n\\n\'', '_', toPosix(h.binDir), toPosix(h.setupCopy)],
+        {
+          cwd: h.dir,
+          env: {
+            ...process.env,
+            GIT_REPO_URL: `file://${toPosix(h.bareDir)}`,
+            JOIF_BACKUP_DIR: toPosix(h.backupDir)
+          },
+          encoding: 'utf8'
+        }
+      );
+    } catch (e) {
+      rc = e.status ?? 1;
+    }
+    assert.equal(rc, 1);
+  }
+
+  // Caso 4: Si /root/joif-core/.git existe con cambios locales rastreados -> guarda .patch antes de git reset --hard
+  {
+    const h = buildSetupHarness();
+    runBash(`
+      git clone -b main "$BARE_DIR" "$JOIF_DIR" >/dev/null 2>&1
+      printf 'echo setup_local_edit\\n' >> "$JOIF_DIR/menu.sh"
+    `, {
+      BARE_DIR: toPosix(h.bareDir),
+      JOIF_DIR: toPosix(h.joifDir)
+    });
+
+    execFileSync(
+      resolveBashBin(),
+      ['-c', 'export PATH="$1:$PATH"; "$2" <<< $\'\\n\\n\\n\'', '_', toPosix(h.binDir), toPosix(h.setupCopy)],
+      {
+        cwd: h.dir,
+        env: {
+          ...process.env,
+          GIT_REPO_URL: `file://${toPosix(h.bareDir)}`,
+          JOIF_BACKUP_DIR: toPosix(h.backupDir),
+          JOIF_DIR: toPosix(h.joifDir),
+          JOIF_ENV: toPosix(path.join(h.joifDir, '.env'))
+        },
+        encoding: 'utf8'
+      }
+    );
+
+    const patches = fs.readdirSync(h.backupDir).filter(f => /^pre-setup-\d{8}_\d{6}\.patch$/.test(f));
+    assert.equal(patches.length, 1);
+    assert.match(fs.readFileSync(path.join(h.backupDir, patches[0]), 'utf8'), /setup_local_edit/);
+    assert.equal(fs.readFileSync(path.join(h.joifDir, 'menu.sh'), 'utf8').includes('setup_local_edit'), false);
+  }
+
+  // Caso 5: Si npm install --omit=dev falla -> setup aborta con exit 1
+  {
+    const h = buildSetupHarness({ failNpm: true });
+    let rc = 0;
+    try {
+      execFileSync(
+        resolveBashBin(),
+        ['-c', 'export PATH="$1:$PATH"; "$2" <<< $\'\\n\\n\\n\'', '_', toPosix(h.binDir), toPosix(h.setupCopy)],
+        {
+          cwd: h.dir,
+          env: {
+            ...process.env,
+            GIT_REPO_URL: `file://${toPosix(h.bareDir)}`,
+            JOIF_BACKUP_DIR: toPosix(h.backupDir)
+          },
+          encoding: 'utf8'
+        }
+      );
+    } catch (e) {
+      rc = e.status ?? 1;
+    }
+    assert.equal(rc, 1);
+  }
+});
+
+test('P1-06 (Git Bash): autolink.sh rejects remote http:// portal URLs and allows https:// plus local http://127.0.0.1/localhost/[::1]', t => {
+  const autolinkScript = fs.readFileSync(path.join(__dirname, 'modules', 'tools', 'autolink.sh'), 'utf8');
+  assert.match(autolinkScript, /is_safe_autolink_portal_url\(\)/);
+  assert.match(autolinkScript, /127\\\.0\\\.0\\\.1\|localhost\|\\\[::1\\\]/);
+
+  const urlChecks = runBash(`
+    source ./modules/tools/autolink.sh
+    for good in "https://shop.joif.net" "https://panel.joif.net:8443/v1" "http://127.0.0.1" "http://127.0.0.1:3000" "http://localhost:8080/api" "http://[::1]:3000"; do
+      is_safe_autolink_portal_url "$good" || { echo "GOOD_REJECTED:$good"; exit 1; }
+      echo "ALLOW:$good"
+    done
+    for bad in "http://shop.joif.net" "http://192.168.1.50:3000" "http://localhost.evil.com" "http://127.0.0.1.evil.com" "http://localhost@evil.com" "ftp://shop.joif.net" "https://" ""; do
+      if is_safe_autolink_portal_url "$bad"; then echo "BAD_ALLOWED:$bad"; exit 1; fi
+      echo "BLOCK:$bad"
+    done
+  `).trim().split(/\r?\n/);
+
+  assert.equal(urlChecks.filter(l => l.startsWith('ALLOW:')).length, 6);
+  assert.equal(urlChecks.filter(l => l.startsWith('BLOCK:')).length, 8);
+
+  const toPosix = p => p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`);
+  const dir = fixture(t);
+  const joifDir = path.join(dir, 'joif-core');
+  const envFile = path.join(joifDir, '.env');
+  const curlLog = path.join(dir, 'curl.log');
+  const etcDir = path.join(dir, 'etc');
+  fs.mkdirSync(path.join(joifDir, 'core'), { recursive: true });
+  fs.mkdirSync(path.join(etcDir, 'ssh', 'sshd_config.d'), { recursive: true });
+  fs.writeFileSync(path.join(etcDir, 'shells'), '/bin/sh\n/bin/bash\n', 'utf8');
+  fs.copyFileSync(path.join(__dirname, 'core', 'utils.sh'), path.join(joifDir, 'core', 'utils.sh'));
+  fs.writeFileSync(envFile, 'PORT=3000\nAPI_KEY=local-node-secret-abc\n', 'utf8');
+  const autolinkCopy = path.join(dir, 'autolink.sh');
+  fs.writeFileSync(
+    autolinkCopy,
+    autolinkScript
+      .replaceAll('/root/.JOIF_domain', toPosix(path.join(dir, '.JOIF_domain')))
+      .replaceAll('/etc/shells', toPosix(path.join(etcDir, 'shells')))
+      .replaceAll('/etc/ssh/sshd_config.d', toPosix(path.join(etcDir, 'ssh', 'sshd_config.d')))
+      .replaceAll('/etc/ssh', toPosix(path.join(etcDir, 'ssh')))
+      .replaceAll('/run/sshd', toPosix(path.join(dir, 'run_sshd')))
+      .replaceAll('/root/joif-core', toPosix(joifDir)),
+    'utf8'
+  );
+
+  const runAutolinkCli = (portalUrl, token) => runBash(`
+    source "$AUTOLINK_COPY"
+    get_cached_public_ip() { echo "203.0.113.10"; }
+    ensure_firewall_port() { :; }
+    close_external_api_port() { :; }
+    persist_firewall() { :; }
+    safe_reload_ssh() { return 0; }
+    sshd() { return 0; }
+    systemctl() { return 0; }
+    sleep() { :; }
+    jq() { echo '{"ok":true}'; }
+    curl() {
+      echo "CURL:$*" >> "$CURL_LOG"
+      if [[ "$*" == *"ipwho.is"* ]]; then echo '{"country_code":"AR","country":"Argentina"}'; return 0; fi
+      if [[ "$*" == *"/health"* ]]; then echo '{"ok":true}'; return 0; fi
+      echo '{"success":true}'
+      return 0
+    }
+    rc=0
+    ejecutar_autolink "$TARGET_PORTAL" "$TARGET_TOKEN" "nodo-test" "cli" || rc=$?
+    echo "RC=$rc"
+  `, {
+    AUTOLINK_COPY: toPosix(autolinkCopy),
+    JOIF_DIR: toPosix(joifDir),
+    JOIF_ENV: toPosix(envFile),
+    CURL_LOG: toPosix(curlLog),
+    TARGET_PORTAL: portalUrl,
+    TARGET_TOKEN: token
+  });
+
+  // 1. Remoto HTTP bloqueado antes de enviar Authorization: Bearer
+  const remoteHttpOut = runAutolinkCli('http://remote.joif.net', 'joif_live_secret');
+  assert.match(remoteHttpOut, /RC=1/);
+  assert.match(remoteHttpOut, /rechazada/i);
+  assert.equal(fs.existsSync(curlLog), false, 'No debe enviar credenciales a portal http:// remoto');
+
+  // 2. HTTPS remoto permitido
+  const httpsOut = runAutolinkCli('https://shop.joif.net/', 'joif_live_https');
+  assert.match(httpsOut, /RC=0/);
+  let sentLog = fs.readFileSync(curlLog, 'utf8');
+  assert.match(sentLog, /https:\/\/shop\.joif\.net\/api\/admin\/servers/);
+  assert.match(sentLog, /Authorization: Bearer joif_live_https/);
+
+  // 3. HTTP loopback 127.0.0.1 permitido
+  fs.writeFileSync(curlLog, '', 'utf8');
+  const localHttpOut = runAutolinkCli('http://127.0.0.1:3000', 'joif_live_local');
+  assert.match(localHttpOut, /RC=0/);
+  sentLog = fs.readFileSync(curlLog, 'utf8');
+  assert.match(sentLog, /http:\/\/127\.0\.0\.1:3000\/api\/admin\/servers/);
+  assert.match(sentLog, /Authorization: Bearer joif_live_local/);
+});
+
+test('P1-03 (Git Bash): telegram_manager.sh enforces positive TELEGRAM_ADMIN_USER_ID for negative group IDs, allows clearing on positive ID, and shows both in status', t => {
+  const tgScript = fs.readFileSync(path.join(__dirname, 'modules', 'tools', 'telegram_manager.sh'), 'utf8');
+  assert.match(tgScript, /\^\[0-9\]\+\(,\[0-9\]\+\)\*\$/);
+  assert.match(tgScript, /set_env_tg "TELEGRAM_ADMIN_USER_ID"/);
+  assert.match(tgScript, /show_telegram_status/);
+
+  const toPosix = p => p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`);
+  const dir = fixture(t);
+  const envFile = path.join(dir, '.env');
+  const svcFile = path.join(dir, 'joif-telegram.service');
+
+  // 1. Validación unitaria de TELEGRAM_ADMIN_USER_ID
+  const idCheck = runBash(`
+    source ./modules/tools/telegram_manager.sh
+    is_valid_telegram_admin_user_ids "123456789" && echo "OK_ONE"
+    is_valid_telegram_admin_user_ids "111,222,333" && echo "OK_LIST"
+    for bad in "" "0" "111,0" "-100123" "abc" "111," ",111" "111 222"; do
+      if is_valid_telegram_admin_user_ids "$bad"; then echo "BAD_OK:$bad"; exit 1; fi
+      echo "BAD:$bad"
+    done
+  `).trim().split(/\r?\n/);
+  assert.equal(idCheck[0], 'OK_ONE');
+  assert.equal(idCheck[1], 'OK_LIST');
+  assert.equal(idCheck.filter(l => l.startsWith('BAD:')).length, 8);
+
+  // 2. Grupo negativo sin TELEGRAM_ADMIN_USER_ID -> falla y NO guarda ID de grupo en .env
+  const resMissing = runBash(`
+    source ./modules/tools/telegram_manager.sh
+    ui_title() { :; }
+    pause() { :; }
+    sleep() { :; }
+    systemctl() { return 0; }
+    rc=0
+    activar_bot <<< $'123:BOTTOKEN\\n-1001234567890\\n\\n' || rc=$?
+    echo "RC=$rc"
+  `, { JOIF_ENV: toPosix(envFile), JOIF_TG_SVC: toPosix(svcFile) });
+  assert.match(resMissing, /RC=1/);
+  assert.equal(fs.existsSync(envFile), false);
+
+  // 3. Grupo negativo con lista válida -> guarda TELEGRAM_ADMIN_ID y TELEGRAM_ADMIN_USER_ID en .env
+  const resGroupOk = runBash(`
+    source ./modules/tools/telegram_manager.sh
+    ui_title() { :; }
+    pause() { :; }
+    sleep() { :; }
+    systemctl() { return 0; }
+    rc=0
+    activar_bot <<< $'123:BOTTOKEN\\n-1001234567890\\n111222, 333444\\n' || rc=$?
+    echo "RC=$rc"
+    show_telegram_status
+  `, { JOIF_ENV: toPosix(envFile), JOIF_TG_SVC: toPosix(svcFile) });
+  assert.match(resGroupOk, /RC=0/);
+  const envGroup = fs.readFileSync(envFile, 'utf8');
+  assert.match(envGroup, /^TELEGRAM_ADMIN_ID=-1001234567890$/m);
+  assert.match(envGroup, /^TELEGRAM_ADMIN_USER_ID=111222,333444$/m);
+  assert.match(resGroupOk, /TELEGRAM_ADMIN_ID[\s\S]*-1001234567890/);
+  assert.match(resGroupOk, /TELEGRAM_ADMIN_USER_ID[\s\S]*111222,333444/);
+
+  // 4. Cambio a ID positivo con '-' -> limpia TELEGRAM_ADMIN_USER_ID previo
+  const resClear = runBash(`
+    source ./modules/tools/telegram_manager.sh
+    ui_title() { :; }
+    pause() { :; }
+    sleep() { :; }
+    systemctl() { return 0; }
+    rc=0
+    activar_bot <<< $'123:BOTTOKEN\\n987654321\\n-\\n' || rc=$?
+    echo "RC=$rc"
+  `, { JOIF_ENV: toPosix(envFile), JOIF_TG_SVC: toPosix(svcFile) });
+  assert.match(resClear, /RC=0/);
+  const envCleared = fs.readFileSync(envFile, 'utf8');
+  assert.match(envCleared, /^TELEGRAM_ADMIN_ID=987654321$/m);
+  assert.equal(/^TELEGRAM_ADMIN_USER_ID=/m.test(envCleared), false);
+});
+
+test('P2-06 (Git Bash): network_tuning.sh captures sysctl --system output and warns with error lines on non-zero exit', t => {
+  const tuningScript = fs.readFileSync(path.join(__dirname, 'modules', 'system', 'network_tuning.sh'), 'utf8');
+  assert.equal(/sysctl --system\s*>\s*\/dev\/null/.test(tuningScript), false);
+  assert.match(tuningScript, /sysctl_out=\$\(sysctl --system 2>&1\)/);
+  assert.match(tuningScript, /sysctl_rc=\$\?/);
+  assert.match(tuningScript, /sysctl_rc" -ne 0/);
+
+  const toPosix = p => p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`);
+  const runTuning = (sysctlStub) => {
+    const dir = fixture(t);
+    const etcDir = path.join(dir, 'etc');
+    const binDir = path.join(dir, 'bin');
+    fs.mkdirSync(path.join(etcDir, 'modules-load.d'), { recursive: true });
+    fs.mkdirSync(path.join(etcDir, 'sysctl.d'), { recursive: true });
+    fs.mkdirSync(path.join(etcDir, 'ssh', 'sshd_config.d'), { recursive: true });
+    fs.mkdirSync(path.join(etcDir, 'security', 'limits.d'), { recursive: true });
+    fs.mkdirSync(path.join(etcDir, 'systemd', 'system'), { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+
+    const meminfoFile = path.join(dir, 'meminfo');
+    fs.writeFileSync(meminfoFile, 'MemTotal:        1024000 kB\n', 'utf8');
+
+    const patchedTuning = tuningScript
+      .replaceAll('/etc/modules-load.d', toPosix(path.join(etcDir, 'modules-load.d')))
+      .replaceAll('/etc/sysctl.d', toPosix(path.join(etcDir, 'sysctl.d')))
+      .replaceAll('/etc/ssh/sshd_config.d', toPosix(path.join(etcDir, 'ssh', 'sshd_config.d')))
+      .replaceAll('/etc/security/limits.d', toPosix(path.join(etcDir, 'security', 'limits.d')))
+      .replaceAll('/etc/systemd/system', toPosix(path.join(etcDir, 'systemd', 'system')))
+      .replaceAll('/run/sshd', toPosix(path.join(dir, 'run_sshd')))
+      .replaceAll('/proc/meminfo', toPosix(meminfoFile))
+      .replaceAll('/usr/local/bin/badvpn-udpgw', toPosix(path.join(dir, 'no_badvpn')))
+      .replaceAll('/usr/bin/badvpn-udpgw', toPosix(path.join(dir, 'no_badvpn2')));
+
+    const tuningCopy = path.join(dir, 'network_tuning.sh');
+    fs.writeFileSync(tuningCopy, patchedTuning, 'utf8');
+
+    const writeStub = (name, body) => fs.writeFileSync(path.join(binDir, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+    writeStub('clear', 'exit 0');
+    writeStub('modprobe', 'exit 0');
+    writeStub('sshd', 'exit 0');
+    writeStub('systemctl', 'exit 0');
+    writeStub('ssh', 'exit 0');
+    writeStub('sysctl', sysctlStub);
+
+    return execFileSync(
+      resolveBashBin(),
+      ['-c', 'export PATH="$1:$PATH"; "$2" <<< ""', '_', toPosix(binDir), toPosix(tuningCopy)],
+      { cwd: dir, env: { ...process.env }, encoding: 'utf8' }
+    );
+  };
+
+  const failOut = runTuning('echo \'sysctl: setting key "net.ipv4.tcp_notsent_lowat": Invalid argument\' >&2\nexit 255');
+  assert.match(failOut, /advertencias\/errores \(código 255\)/);
+  assert.match(failOut, /Invalid argument/);
+  assert.equal(failOut.includes('aplicados con éxito'), false);
+
+  const okOut = runTuning('exit 0');
+  assert.match(okOut, /Módulo TCP BBR, búferes y colas FQ aplicados con éxito/);
+});

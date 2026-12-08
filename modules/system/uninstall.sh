@@ -22,23 +22,45 @@ read -r -p "$(echo -e "${yellow}¿Respaldar la base de datos antes de borrar? [S
 read -r -p "$(echo -e "${yellow}¿Eliminar también las cuentas VPN de Linux? [s/N]: ${plain}")" purge_users
 
 echo -e "\n${blue}[1/4] Deteniendo servicios activos antes de respaldar/purgar...${plain}"
-for svc in joif joif-proxy joif-limitador joif-api joif-smartdns-client joif-smartdns-watchdog joif-firewall joif-telegram badvpn-dual badvpn badvpn-7300 badvpn-7200; do
+JOIF_SERVICES=(joif joif-proxy joif-limitador joif-api joif-smartdns-client joif-smartdns-watchdog joif-firewall joif-telegram badvpn-dual badvpn badvpn-7300 badvpn-7200)
+for svc in "${JOIF_SERVICES[@]}"; do
     systemctl stop "$svc" 2>/dev/null || true
+done
+if [ -f /etc/stunnel/stunnel.conf ] && grep -qE '^\[ssl-proxy\]' /etc/stunnel/stunnel.conf 2>/dev/null; then
+    systemctl stop stunnel4 2>/dev/null || true
+fi
+
+if [[ ! "$backup_db" =~ ^[Nn]$ ]] && [ -f /root/joif-core/database.sqlite ]; then
+    BACKUP_DEST="/root/joif-users-backup-$(date +%Y%m%d-%H%M).sqlite"
+    BACKUP_OK=0
+    if command -v sqlite3 >/dev/null 2>&1; then
+        if sqlite3 /root/joif-core/database.sqlite ".backup '${BACKUP_DEST}'" 2>/dev/null && [ -s "$BACKUP_DEST" ]; then
+            BACKUP_CHK=$(sqlite3 "$BACKUP_DEST" "PRAGMA integrity_check;" 2>/dev/null | tr -d '\r' || true)
+            if [ "${BACKUP_CHK,,}" = "ok" ]; then
+                BACKUP_OK=1
+            fi
+        fi
+    elif [ ! -s /root/joif-core/database.sqlite-wal ] && cp -f /root/joif-core/database.sqlite "$BACKUP_DEST" 2>/dev/null && [ -s "$BACKUP_DEST" ]; then
+        BACKUP_OK=1
+    fi
+    if [ "$BACKUP_OK" -ne 1 ]; then
+        rm -f "$BACKUP_DEST" 2>/dev/null || true
+        echo -e "  ${red}✖ Error: Falló la creación o verificación de integridad (PRAGMA integrity_check) del respaldo en ${BACKUP_DEST}.${plain}"
+        echo -e "  ${red}✖ Desinstalación abortada antes de purgar usuarios o borrar /root/joif-core.${plain}"
+        exit 1
+    fi
+    chmod 600 "$BACKUP_DEST" 2>/dev/null || true
+    echo -e "  ${green}✔ Respaldo guardado en: ${BACKUP_DEST}${plain}"
+fi
+
+for svc in "${JOIF_SERVICES[@]}"; do
     systemctl disable "$svc" 2>/dev/null || true
     rm -f "/etc/systemd/system/${svc}.service"
 done
 if [ -f /etc/stunnel/stunnel.conf ] && grep -qE '^\[ssl-proxy\]' /etc/stunnel/stunnel.conf 2>/dev/null; then
-    systemctl stop stunnel4 2>/dev/null || true
     systemctl disable stunnel4 2>/dev/null || true
 fi
 systemctl daemon-reload
-
-if [[ ! "$backup_db" =~ ^[Nn]$ ]] && [ -f /root/joif-core/database.sqlite ]; then
-    BACKUP_DEST="/root/joif-users-backup-$(date +%Y%m%d-%H%M).sqlite"
-    sqlite3 /root/joif-core/database.sqlite ".backup '${BACKUP_DEST}'" 2>/dev/null || cp -f /root/joif-core/database.sqlite "$BACKUP_DEST"
-    chmod 600 "$BACKUP_DEST" 2>/dev/null || true
-    echo -e "  ${green}✔ Respaldo guardado en: ${BACKUP_DEST}${plain}"
-fi
 
 if [[ "$purge_users" =~ ^[SsYy]$ ]] && [ -f /root/joif-core/database.sqlite ]; then
     while IFS='|' read -r uname _uhwid; do

@@ -12,6 +12,26 @@ main() {
     local SUCCESS=0
     if [ -d "/root/joif-core/.git" ]; then
         cd /root/joif-core || exit 1
+        local BACKUP_DIR="${JOIF_BACKUP_DIR:-/root/joif-backups}"
+        local local_status="" local_diff="" patch_file=""
+        local_status=$(git status --porcelain 2>/dev/null || true)
+        if [ -n "$local_status" ]; then
+            local_diff=$(git diff HEAD 2>/dev/null || true)
+            [ -z "$local_diff" ] && local_diff=$(git diff 2>/dev/null || true)
+            if [ -n "$local_diff" ]; then
+                if ! mkdir -p "$BACKUP_DIR"; then
+                    echo -e " \033[1;31m✖ Error: No se pudo crear ${BACKUP_DIR} para respaldar cambios locales.\033[0m"
+                    exit 1
+                fi
+                patch_file="${BACKUP_DIR}/pre-update-$(date +%Y%m%d_%H%M%S).patch"
+                if ! printf '%s\n' "$local_diff" > "$patch_file"; then
+                    echo -e " \033[1;31m✖ Error: No se pudo guardar el respaldo en ${patch_file}.\033[0m"
+                    exit 1
+                fi
+                chmod 600 "$patch_file" 2>/dev/null || true
+                echo -e " \033[1;33m[*] Cambios locales rastreados respaldados en: ${patch_file}\033[0m"
+            fi
+        fi
         local attempt
         for attempt in 1 2 3; do
             if git fetch origin main >/dev/null 2>&1 && git reset --hard origin/main >/dev/null 2>&1; then
