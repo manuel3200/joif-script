@@ -23,6 +23,24 @@ managed_mode_blocked_notice() {
     pause
 }
 
+normalize_gb_limit() {
+    local val="${1:-0}"
+    [ -z "$val" ] && val="0"
+    if [[ ! "$val" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        echo "0"
+        return 0
+    fi
+    local int_part="${val%%.*}"
+    local frac_part=""
+    [[ "$val" == *.* ]] && frac_part=".${val#*.}"
+    if [[ "$int_part" =~ ^0+([1-9][0-9]*)$ ]]; then
+        int_part="${BASH_REMATCH[1]}"
+    elif [[ "$int_part" =~ ^0+$ ]]; then
+        int_part="0"
+    fi
+    echo "${int_part}${frac_part}"
+}
+
 crear_usuario() {
     if is_managed_mode; then
         managed_mode_blocked_notice
@@ -52,17 +70,18 @@ crear_usuario() {
 
             read -r -p "$(echo -e "${white}Días de vigencia [30]: ${plain}")" u_days
             u_days="${u_days:-30}"
-            if [[ ! "$u_days" =~ ^[1-9][0-9]*$ ]]; then
+            if [[ ! "$u_days" =~ ^[0-9]+$ ]] || (( 10#$u_days < 1 )); then
                 echo -e "${red}✖ Días de vigencia inválidos (entero >= 1).${plain}"; sleep 1; return
             fi
+            u_days=$((10#$u_days))
             read -r -p "$(echo -e "${white}Límite de conexiones [1]: ${plain}")" u_lim
             u_lim="${u_lim:-1}"
-            if [[ ! "$u_lim" =~ ^[1-9][0-9]*$ ]]; then
+            if [[ ! "$u_lim" =~ ^[0-9]+$ ]] || (( 10#$u_lim < 1 )); then
                 echo -e "${red}✖ Límite de conexiones inválido (entero >= 1).${plain}"; sleep 1; return
             fi
+            u_lim=$((10#$u_lim))
             read -r -p "$(echo -e "${white}Límite de datos en GB [Enter = 0 Ilimitado]: ${plain}")" u_gb
-            u_gb="${u_gb:-0}"
-            [[ ! "$u_gb" =~ ^[0-9]+([.][0-9]+)?$ ]] && u_gb="0"
+            u_gb=$(normalize_gb_limit "$u_gb")
 
             local exp_iso
             exp_iso=$(date -d "+${u_days} days" --iso-8601=seconds)
@@ -83,8 +102,7 @@ crear_usuario() {
             [ -z "$d_suf" ] && d_suf="$(date +%H%M%S)"
             [[ "$d_suf" != demo-* ]] && d_suf="demo-${d_suf}"
             read -r -p "$(echo -e "${white}Límite de datos en GB [Enter = 0 Ilimitado]: ${plain}")" u_gb
-            u_gb="${u_gb:-0}"
-            [[ ! "$u_gb" =~ ^[0-9]+([.][0-9]+)?$ ]] && u_gb="0"
+            u_gb=$(normalize_gb_limit "$u_gb")
 
             local d_pass exp_iso
             d_pass=$(openssl rand -hex 4 2>/dev/null || echo "demo$(date +%M%S)")
@@ -110,12 +128,12 @@ crear_usuario() {
 
             read -r -p "$(echo -e "${white}Días de vigencia [30]: ${plain}")" u_days
             u_days="${u_days:-30}"
-            if [[ ! "$u_days" =~ ^[1-9][0-9]*$ ]]; then
+            if [[ ! "$u_days" =~ ^[0-9]+$ ]] || (( 10#$u_days < 1 )); then
                 echo -e "${red}✖ Días de vigencia inválidos (entero >= 1).${plain}"; sleep 1; return
             fi
+            u_days=$((10#$u_days))
             read -r -p "$(echo -e "${white}Límite de datos en GB [Enter = 0 Ilimitado]: ${plain}")" u_gb
-            u_gb="${u_gb:-0}"
-            [[ ! "$u_gb" =~ ^[0-9]+([.][0-9]+)?$ ]] && u_gb="0"
+            u_gb=$(normalize_gb_limit "$u_gb")
             local exp_iso
             exp_iso=$(date -d "+${u_days} days" --iso-8601=seconds)
             summary_exp=$(date -d "+${u_days} days" +"%d/%m/%Y")
@@ -252,8 +270,8 @@ seleccionar_usuario_desde_api() {
     read -r -p "$(echo -e "${white}Número o nombre de usuario (0 para cancelar): ${plain}")" target
     [ -z "$target" ] || [ "$target" = "0" ] && return 1
 
-    if [[ "$target" =~ ^[0-9]+$ ]] && (( target >= 1 && target <= ${#usernames[@]} )); then
-        SELECTED_USER="${usernames[$((target - 1))]}"
+    if [[ "$target" =~ ^[0-9]+$ ]] && (( 10#$target >= 1 && 10#$target <= ${#usernames[@]} )); then
+        SELECTED_USER="${usernames[$((10#$target - 1))]}"
     else
         SELECTED_USER="$target"
     fi
@@ -301,17 +319,20 @@ editar_renovar_usuario() {
     case "$opt_ed" in
         1)
             read -r -p "$(echo -e "${white}Días a añadir (ej. 30): ${plain}")" d_add
-            [[ ! "$d_add" =~ ^[0-9]+$ ]] && return
+            if [[ ! "$d_add" =~ ^[0-9]+$ ]] || (( 10#$d_add < 1 )); then return; fi
+            d_add=$((10#$d_add))
             patch_json=$(jq -n --argjson add_days "$d_add" '{add_days:$add_days}')
             ;;
         2)
             read -r -p "$(echo -e "${white}Vigencia desde hoy en días (ej. 30): ${plain}")" d_set
-            [[ ! "$d_set" =~ ^[0-9]+$ ]] && return
+            if [[ ! "$d_set" =~ ^[0-9]+$ ]] || (( 10#$d_set < 1 )); then return; fi
+            d_set=$((10#$d_set))
             patch_json=$(jq -n --argjson set_days "$d_set" '{set_days:$set_days}')
             ;;
         3)
             read -r -p "$(echo -e "${white}Nuevo límite de conexiones [1-100]: ${plain}")" n_lim
-            [[ ! "$n_lim" =~ ^[0-9]+$ ]] && return
+            if [[ ! "$n_lim" =~ ^[0-9]+$ ]] || (( 10#$n_lim < 1 )); then return; fi
+            n_lim=$((10#$n_lim))
             patch_json=$(jq -n --argjson max_connections "$n_lim" '{max_connections:$max_connections}')
             ;;
         4)
@@ -585,9 +606,10 @@ gestionar_checkuser_y_seguridad() {
             1)
                 read -r -p "$(echo -e "${white}Puerto [3000-3500] (${cur_port}): ${plain}")" port_input
                 port_input="${port_input:-$cur_port}"
-                if [[ ! "$port_input" =~ ^[0-9]+$ ]] || (( port_input < 3000 || port_input > 3500 )); then
+                if [[ ! "$port_input" =~ ^[0-9]+$ ]] || (( 10#$port_input < 3000 || 10#$port_input > 3500 )); then
                     echo -e "  ${red}✖ El puerto debe estar entre 3000 y 3500.${plain}"; sleep 2; continue
                 fi
+                port_input=$((10#$port_input))
 
                 mkdir -p "$JOIF_DIR"
                 if [ ! -f "$JOIF_ENV" ]; then
@@ -634,6 +656,8 @@ EOF
                 systemctl daemon-reload
                 systemctl enable joif >/dev/null 2>&1
                 systemctl restart joif
+                systemctl is-active --quiet joif-proxy && systemctl restart joif-proxy 2>/dev/null || true
+                systemctl is-active --quiet joif-telegram && systemctl restart joif-telegram 2>/dev/null || true
                 if is_managed_mode; then
                     close_external_api_port "$port_input"
                     if [ "$port_input" != "3000" ]; then
@@ -681,6 +705,7 @@ EOF
                 { echo "API_KEY=${rk}"; echo "NODE_API_SECRET=${rk}"; } >> "$JOIF_ENV"
                 chmod 600 "$JOIF_ENV"
                 systemctl restart joif 2>/dev/null || true
+                systemctl is-active --quiet joif-telegram && systemctl restart joif-telegram 2>/dev/null || true
                 echo -e "  ${green}✔ Nueva API_KEY generada:${plain} ${yellow}${rk}${plain}"
                 pause
                 ;;

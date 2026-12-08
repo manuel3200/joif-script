@@ -159,9 +159,23 @@ function createAuspexClient({
     return maxVer;
   }
 
-  async function refreshLease(now = nowFn()) {
+  async function refreshLease(now = nowFn(), { unlockLinuxOnRecovery = true } = {}) {
+    const wasExpired = leaseExpired;
     lastValidSyncMs = now;
     authLeaseExpiresAt = maxOfflineMs > 0 ? now + maxOfflineMs : 0;
+    if (wasExpired && unlockLinuxOnRecovery && (process.platform === 'linux' || system)) {
+      await withMutex(async () => {
+        try {
+          const { rows } = await db.query("SELECT username FROM users WHERE status = 'active'");
+          for (const r of rows) {
+            try {
+              const uname = security.linuxName(r.username);
+              await runSys('sudo', ['-n', 'usermod', '-U', '--', uname]);
+            } catch (_) {}
+          }
+        } catch (_) {}
+      });
+    }
     leaseExpired = false;
     await persistMeta();
   }
@@ -586,8 +600,7 @@ function createAuspexClient({
       lastSyncSeq = msg.sync_seq;
     }
     await persistTombstones();
-    await persistMeta();
-    await refreshLease(now);
+    await refreshLease(now, { unlockLinuxOnRecovery: false });
     await sendHeartbeat();
   }
 

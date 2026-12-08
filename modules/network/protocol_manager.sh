@@ -169,11 +169,25 @@ gestionar_ws_proxy() {
                 echo -e "\n  ${gray}Puertos recomendados Cloudflare/CDN: 80, 8080, 8880, 2052, 2082${plain}"
                 echo -e "  ${gray}Escribe los puertos separados por coma (ej: 80,8080) o '80' para dejar solo el 80.${plain}"
                 read -r -p "$(echo -e "  ${green}► Puertos [${cur_ports}]: ${plain}")" new_ports
-                new_ports=$(echo "${new_ports:-$cur_ports}" | tr ' ' ',' | tr -cd '0-9,')
-                new_ports=$(echo "$new_ports" | sed 's/,\+/,/g; s/^,//; s/,$//')
-                if [ -z "$new_ports" ]; then
-                    echo -e "  ${red}✖ Lista de puertos inválida.${plain}"; pause; continue
+                local raw_ports clean_ports="" p_tok
+                raw_ports=$(echo "${new_ports:-$cur_ports}" | tr ' ' ',' | tr -cd '0-9,')
+                IFS=',' read -ra port_arr <<< "$raw_ports"
+                for p_tok in "${port_arr[@]}"; do
+                    [ -z "$p_tok" ] && continue
+                    if [[ ! "$p_tok" =~ ^[0-9]+$ ]] || (( 10#$p_tok < 1 || 10#$p_tok > 65535 || 10#$p_tok == 22 )); then
+                        clean_ports=""
+                        break
+                    fi
+                    local p_num=$((10#$p_tok))
+                    case ",${clean_ports}," in
+                        *",${p_num},"*) ;;
+                        *) clean_ports="${clean_ports:+${clean_ports},}${p_num}" ;;
+                    esac
+                done
+                if [ -z "$clean_ports" ]; then
+                    echo -e "  ${red}✖ Lista de puertos inválida (rango 1-65535, distinto de 22).${plain}"; pause; continue
                 fi
+                new_ports="$clean_ports"
                 set_env_val "PROXY_PORTS" "$new_ports"
                 aplicar_ws_proxy "$new_ports"
                 sleep 1
@@ -253,11 +267,16 @@ gestionar_badvpn() {
     if [ -z "$badvpn_bin" ]; then
         echo -e " ${yellow}[*] Compilando badvpn-udpgw...${plain}"
         DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq cmake make gcc g++ build-essential unzip >/dev/null 2>&1
-        rm -rf /tmp/badvpn* 2>/dev/null
-        wget -qO /tmp/badvpn.zip https://github.com/ambrop72/badvpn/archive/master.zip
-        unzip -qo /tmp/badvpn.zip -d /tmp
-        (cd /tmp/badvpn-master && mkdir -p build && cd build && cmake .. -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1 >/dev/null 2>&1 && make install >/dev/null 2>&1)
-        rm -rf /tmp/badvpn* 2>/dev/null
+        local tmp_dir
+        tmp_dir=$(mktemp -d /tmp/joif-badvpn-XXXXXX)
+        if [ -n "$tmp_dir" ] && [ -d "$tmp_dir" ]; then
+            if wget -qO "${tmp_dir}/badvpn.zip" https://github.com/ambrop72/badvpn/archive/master.zip \
+                && unzip -qo "${tmp_dir}/badvpn.zip" -d "$tmp_dir" \
+                && [ -d "${tmp_dir}/badvpn-master" ]; then
+                (cd "${tmp_dir}/badvpn-master" && mkdir -p build && cd build && cmake .. -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1 >/dev/null 2>&1 && make install >/dev/null 2>&1)
+            fi
+            rm -rf "$tmp_dir" 2>/dev/null || true
+        fi
         badvpn_bin="/usr/local/bin/badvpn-udpgw"
     fi
 

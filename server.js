@@ -123,7 +123,8 @@ const authMiddleware = (req, res, next) => {
 
   jwt.verify(token, SESSION_SECRET, { algorithms: ['HS256'] }, (err, user) => {
     if (err) return res.status(403).json({ error: 'Token inválido o expirado' });
-    if (user && user.pwdChangeRequired && req.path !== '/api/auth/change-password') {
+    const reqPath = String(req.path || '').replace(/\/+$/, '') || '/';
+    if (user && user.pwdChangeRequired && reqPath !== '/api/auth/change-password') {
       return res.status(403).json({ error: 'Debes cambiar la contraseña inicial antes de operar.' });
     }
     req.user = user;
@@ -171,6 +172,12 @@ app.post('/api/auth/login', async (req, res) => {
 // Cambio de contraseña obligatorio
 app.post('/api/auth/change-password', authMiddleware, async (req, res) => {
   try {
+    if (req.user && req.user.pwdChangeRequired) {
+      const needsRes = await db.query("SELECT value FROM admin_config WHERE key = 'needs_password_change'");
+      if ((needsRes.rows[0]?.value || 'false') !== 'true') {
+        return res.status(403).json({ error: 'Este token temporal ya fue utilizado. Inicia sesión nuevamente.' });
+      }
+    }
     const { newPassword } = req.body || {};
     if (typeof newPassword !== 'string' || newPassword.length < 12 || newPassword.length > 256) return res.status(400).json({ error: 'La contraseña debe tener entre 12 y 256 caracteres.' });
     await db.query("UPDATE admin_config SET value = ? WHERE key = 'admin_pass'", [security.hashPassword(newPassword)]);
@@ -185,6 +192,7 @@ app.post('/api/auth/change-password', authMiddleware, async (req, res) => {
 });
 
 app.post('/api/users/:username/config', authMiddleware, async (req, res) => {
+  if (rejectIfManaged(res)) return;
   try {
     const host = (req.body || {}).host;
     if (typeof host !== 'string' || host.length > 253 || !/^[A-Za-z0-9.-]+$/.test(host)) return res.status(400).json({ error: 'Host SSH inválido.' });
@@ -619,7 +627,7 @@ app.get(['/health', '/api/health'], async (req, res) => {
 app.get(['/check', '/api/check'], authMiddleware, async (req, res) => {
   try {
     const userRes = await db.query(
-      "SELECT username FROM users WHERE status = 'active' AND (expires_at_ms > ? OR (expires_at_ms IS NULL AND julianday(expiration_date) > julianday('now')))",
+      "SELECT username FROM users WHERE status = 'active' AND (COALESCE(expires_at_ms, 0) > ? OR (COALESCE(expires_at_ms, 0) <= 0 AND julianday(expiration_date) > julianday('now')))",
       [Date.now()]
     );
     const userList = userRes.rows.map(row => row.username);

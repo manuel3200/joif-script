@@ -159,15 +159,53 @@ test('server.js blocks DELETE /api/users in MANAGED without HMAC, avoids alias c
     return res;
   };
 
-  // 1. DELETE /api/users sin firma Auspex -> 403 en MANAGED
+  // 1. DELETE /api/users y mutaciones locales bloqueadas en MANAGED con 403 y 0 escrituras BD
   assert.equal((await call('DELETE /api/users')).statusCode, 403);
+  assert.equal((await call('DELETE /api/users/:username')).statusCode, 403);
+  assert.equal((await call('POST /api/users/:username/revoke')).statusCode, 403);
+  assert.equal((await call('POST /api/users/:username/unlock')).statusCode, 403);
+  assert.equal((await call('PATCH /api/users/:username', { body: { max_connections: 2 } })).statusCode, 403);
+  assert.equal((await call('POST /api/users/:username/config', { body: { host: 'example.invalid' } })).statusCode, 403);
+  assert.equal(queries.length, 0);
 
-  // 2. Ninguna consulta destructiva usa OR alias = ?
-  await call('DELETE /api/users/:username');
-  await call('POST /api/users/:username/revoke');
-  await call('POST /api/users/:username/unlock');
-  await call('PATCH /api/users/:username', { body: { max_connections: 2 } });
-  for (const q of queries) {
+  // 2. En STANDALONE, las consultas destructivas se ejecutan y NUNCA usan OR alias = ?
+  const saRoutes = new Map();
+  const saQueries = [];
+  const saApp = {
+    use() {},
+    listen() {},
+    post(r, ...h) { for (const k of [r].flat()) saRoutes.set('POST ' + k, h.at(-1)); },
+    patch(r, ...h) { for (const k of [r].flat()) saRoutes.set('PATCH ' + k, h.at(-1)); },
+    get(r, ...h) { for (const k of [r].flat()) saRoutes.set('GET ' + k, h.at(-1)); },
+    delete(r, ...h) { for (const k of [r].flat()) saRoutes.set('DELETE ' + k, h.at(-1)); }
+  };
+  const saDb = {
+    async query(sql, params) {
+      saQueries.push({ sql, params });
+      return db.query(sql, params);
+    }
+  };
+  const saDeps = { ...deps, express: () => saApp, './db': saDb };
+  saDeps.express.json = () => () => {};
+  saDeps.express.static = () => () => {};
+  vm.runInNewContext(fs.readFileSync(__dirname + '/server.js', 'utf8'), {
+    require: (n) => saDeps[n],
+    __dirname,
+    process: { platform: 'win32', env: {} },
+    console: { log() {}, error() {} },
+    setTimeout() {}
+  });
+  const callSa = async (key, req = {}) => {
+    const res = { statusCode: 200, status(n) { this.statusCode = n; return this; }, set() { return this; }, json(b) { this.body = b; return this; } };
+    await saRoutes.get(key)({ body: {}, headers: {}, params: { username: 'vip_juan', id: 'vip_juan' }, ...req }, res);
+    return res;
+  };
+  assert.equal((await callSa('POST /api/users/:username/revoke')).statusCode, 200);
+  assert.equal((await callSa('POST /api/users/:username/unlock')).statusCode, 200);
+  assert.equal((await callSa('PATCH /api/users/:username', { body: { max_connections: 2 } })).statusCode, 200);
+  assert.equal((await callSa('DELETE /api/users/:username')).statusCode, 200);
+  assert.ok(saQueries.length > 0, 'Debe ejecutar consultas reales en modo STANDALONE');
+  for (const q of saQueries) {
     assert.ok(!/OR\s+alias\s*=/i.test(q.sql), `Consulta no debe filtrar por alias: ${q.sql}`);
   }
 
@@ -1467,4 +1505,90 @@ test('Regresión Auspex: SYNC_DELTA UPSERT preserva quota_exhausted, handleTelem
   assert.equal(badSnap.ok, false);
   assert.equal(badSnap.reason, 'INVALID_SNAPSHOT_USERS');
   assert.equal(dbRows.has('v_quota_user'), true, 'SYNC_SNAPSHOT malformado no debe borrar usuarios locales');
+});
+
+test('SYNC_DELTA recovery after leaseExpired unlocks all active Linux accounts, not only the delta user', async () => {
+  let simNow = Date.parse('2026-12-06T12:00:00Z');
+  const meta = new Map([['auspex_last_leader_epoch', '1'], ['auspex_last_sync_seq', '1']]);
+  const dbRows = new Map([
+    ['v_user1', {
+      id: 1, user_id: 'u1', entity_version: 1, username: 'v_user1',
+      password: SAMPLE_SHA512, hwid: null, alias: 'v_user1',
+      expiration_date: new Date(simNow + 86400000).toISOString(), expires_at_ms: simNow + 86400000,
+      max_connections: 1, bytes_used: 0, data_limit_bytes: 0, tier: 'VIP', status: 'active'
+    }],
+    ['v_user2', {
+      id: 2, user_id: 'u2', entity_version: 1, username: 'v_user2',
+      password: SAMPLE_SHA512, hwid: null, alias: 'v_user2',
+      expiration_date: new Date(simNow + 86400000).toISOString(), expires_at_ms: simNow + 86400000,
+      max_connections: 1, bytes_used: 0, data_limit_bytes: 0, tier: 'VIP', status: 'active'
+    }]
+  ]);
+  const cmds = [];
+  const db = {
+    async getConfig(k, def = '') { return meta.has(k) ? meta.get(k) : def; },
+    async setConfig(k, v) { meta.set(k, String(v)); },
+    async query(sql, params = []) {
+      const s = sql.trim().toUpperCase();
+      if (s.startsWith('SELECT USERNAME FROM USERS WHERE STATUS = \'ACTIVE\'')) {
+        return { rows: [...dbRows.values()].filter((r) => r.status === 'active').map((r) => ({ username: r.username })), rowCount: 2 };
+      }
+      if (s.startsWith('SELECT ID, USER_ID')) {
+        const key = String(params[0] || '').toLowerCase();
+        const found = [...dbRows.values()].find((r) => r.username.toLowerCase() === key);
+        return found ? { rows: [found], rowCount: 1 } : { rows: [], rowCount: 0 };
+      }
+      if (s.startsWith('SELECT USERNAME, EXPIRES_AT_MS')) {
+        return { rows: [...dbRows.values()], rowCount: dbRows.size };
+      }
+      if (s.startsWith('INSERT INTO USERS')) {
+        return { rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+  };
+  const client = createAuspexClient({
+    db,
+    env: { AUSPEX_SYNC_URL: 'ws://127.0.0.1:9/ws/node', AUSPEX_NODE_TOKEN: 't'.repeat(32), AUSPEX_MAX_OFFLINE_SEC: '60' },
+    system: async (cmd, args) => { cmds.push([cmd, ...args].join(' ')); return ''; },
+    readLinuxUsers: () => ['v_user1', 'v_user2'],
+    nowFn: () => simNow
+  });
+  await client.start();
+  await client.handleMessage(JSON.stringify({
+    type: 'SYNC_SNAPSHOT',
+    leader_epoch: 1,
+    server_time_ms: simNow,
+    sync_seq: 1,
+    users: [
+      { user_id: 'u1', username: 'v_user1', pass_sha512: SAMPLE_SHA512, tier: 'VIP', entity_version: 1, expires_at_ms: simNow + 86400000, max_connections: 1, quota_bytes: 0, status: 'active' },
+      { user_id: 'u2', username: 'v_user2', pass_sha512: SAMPLE_SHA512, tier: 'VIP', entity_version: 1, expires_at_ms: simNow + 86400000, max_connections: 1, quota_bytes: 0, status: 'active' }
+    ]
+  }));
+  cmds.length = 0;
+
+  simNow += 65000;
+  assert.equal(await client.checkOfflineLease(simNow), true);
+  assert.ok(cmds.some((c) => c.includes('usermod -L -- v_user1')));
+  assert.ok(cmds.some((c) => c.includes('usermod -L -- v_user2')));
+  cmds.length = 0;
+
+  // Llega SYNC_DELTA para v_user1 tras corte offline -> debe desbloquear v_user1 Y v_user2
+  const deltaRes = await client.handleMessage(JSON.stringify({
+    type: 'SYNC_DELTA',
+    action: 'UPSERT',
+    event_id: 'evt-recover-all',
+    leader_epoch: 1,
+    server_time_ms: simNow,
+    sync_seq: 2,
+    user: {
+      user_id: 'u1', username: 'v_user1', pass_sha512: SAMPLE_SHA512,
+      tier: 'VIP', entity_version: 2, expires_at_ms: simNow + 86400000, max_connections: 1, quota_bytes: 0, status: 'active'
+    }
+  }));
+  assert.equal(deltaRes.ok, true);
+  assert.equal(client.isLeaseExpired(), false);
+  assert.ok(cmds.some((c) => c.includes('usermod -U -- v_user1')));
+  assert.ok(cmds.some((c) => c.includes('usermod -U -- v_user2')), 'Debe desbloquear tambien al resto de usuarios active tras leaseExpired');
+  client.stop();
 });

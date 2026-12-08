@@ -215,6 +215,13 @@ test('Bug 3 & 4 port: network_tuning.sh, swap_manager.sh and protocol_manager.sh
 
 test('Audit batch: shell scripts enforce LF, managed mode guards, fail-closed update.sh, safe .env writes, no exposed 7300/7200 and clean temp/uninstall', () => {
   const readScript = (...parts) => fs.readFileSync(path.join(__dirname, ...parts), 'utf8');
+  const menuScript = readScript('menu.sh');
+  const limitadorScript = readScript('limitador.sh');
+  const fwScript = readScript('modules', 'network', 'firewall_manager.sh');
+  const smartdnsScript = readScript('modules', 'network', 'smartdns_client.sh');
+  const tuningScript = readScript('modules', 'system', 'network_tuning.sh');
+  const swapScript = readScript('modules', 'system', 'swap_manager.sh');
+  const autostartScript = readScript('modules', 'system', 'autostart_manager.sh');
   const setupScript = readScript('setup');
   const updateScript = readScript('update.sh');
   const utilsScript = readScript('core', 'utils.sh');
@@ -229,29 +236,46 @@ test('Audit batch: shell scripts enforce LF, managed mode guards, fail-closed up
   for (const [name, content] of [
     ['setup', setupScript],
     ['update.sh', updateScript],
+    ['menu.sh', menuScript],
+    ['limitador.sh', limitadorScript],
     ['core/utils.sh', utilsScript],
     ['modules/users/user_manager.sh', userMgrScript],
     ['modules/tools/autolink.sh', autolinkScript],
     ['modules/tools/backup_manager.sh', backupScript],
     ['modules/tools/telegram_manager.sh', telegramScript],
     ['modules/network/protocol_manager.sh', protocolScript],
+    ['modules/network/firewall_manager.sh', fwScript],
+    ['modules/network/smartdns_client.sh', smartdnsScript],
+    ['modules/system/network_tuning.sh', tuningScript],
+    ['modules/system/swap_manager.sh', swapScript],
+    ['modules/system/autostart_manager.sh', autostartScript],
     ['modules/system/cleaner.sh', cleanerScript],
     ['modules/system/uninstall.sh', uninstallScript]
   ]) {
     assert.equal(content.includes('\r\n'), false, `${name} debe mantener saltos de línea LF`);
   }
 
-  // A-04: update.sh sin respaldo zip externo y con reintento fail-closed
+  // A-04: update.sh sin respaldo zip externo y con reintento fail-closed + lockfile + tuning automático
   assert.equal(updateScript.includes('repo.juanconnect.online'), false);
   assert.equal(updateScript.includes('joif-repo.zip'), false);
   assert.match(updateScript, /for\s+attempt\s+in\s+1\s+2\s+3/);
   assert.match(updateScript, /sleep\s+2/);
   assert.ok(updateScript.includes('git fetch origin main') && updateScript.includes('git reset --hard origin/main'));
   assert.match(updateScript, /exit\s+1/);
+  assert.equal(updateScript.includes('npm --prefix /root/joif-core ci'), false);
+  assert.equal(/\bnpm\b[^\n]*\bci\b/.test(updateScript), false);
+  assert.ok(updateScript.includes('.joif-lock.sha256') && updateScript.includes('npm --prefix /root/joif-core install --omit=dev'));
+  assert.ok(updateScript.includes('aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com'));
+  assert.match(updateScript, /ensure_trailing_newline "\$VPN_SPEED_CONF"\s+echo "LoginGraceTime 20" >> "\$VPN_SPEED_CONF"/);
+  assert.ok(updateScript.includes("LOWAT_RE='^([[:space:]]*)net\\.ipv4\\.tcp_notsent_lowat[[:space:]]*=[[:space:]]*16384([[:space:]]*(#.*)?)$'"));
+  assert.ok(updateScript.includes('grep -qE "$LOWAT_RE" "$SYSCTL_TUNING"'));
+  assert.ok(updateScript.includes('sed -i -E "s/${LOWAT_RE}/\\\\1net.ipv4.tcp_notsent_lowat = 32768\\\\2/" "$SYSCTL_TUNING"'));
+  assert.ok(updateScript.includes('tcp_notsent_lowat = 32768'));
 
-  // A-02 + M-02 (utils.sh): is_managed_mode e ip6tables fallback en ensure_firewall_port
+  // A-02 + M-02 (utils.sh): is_managed_mode e ip6tables independiente de ufw en ensure_firewall_port
   assert.match(utilsScript, /is_managed_mode\(\)/);
   assert.ok(utilsScript.includes('OPERATING_MODE') && utilsScript.includes('AUSPEX_SYNC_URL') && utilsScript.includes('AUSPEX_NODE_TOKEN'));
+  assert.equal(/elif command -v ip6tables/.test(utilsScript), false, 'ensure_firewall_port debe ejecutar ip6tables aunque ufw exista');
   assert.match(utilsScript, /ip6tables -L INPUT -n/);
   assert.match(utilsScript, /ip6tables -I INPUT 1 -p "\$proto" --dport "\$port" -j ACCEPT/);
 
@@ -262,6 +286,8 @@ test('Audit batch: shell scripts enforce LF, managed mode guards, fail-closed up
   assert.match(userMgrScript, /eliminar_usuario[\s\S]*joif_api_call "DELETE" "\/api\/users"[\s\S]*\[ "\$API_HTTP_CODE" = "200" \]/);
   assert.match(userMgrScript, /\.session-secret[\s\S]*systemctl is-active --quiet joif-proxy && systemctl restart joif-proxy/);
   assert.match(userMgrScript, /Environment=NODE_ENV=production/);
+  assert.match(userMgrScript, /systemctl restart joif\s+systemctl is-active --quiet joif-proxy && systemctl restart joif-proxy[\s\S]*systemctl is-active --quiet joif-telegram && systemctl restart joif-telegram/);
+  assert.match(userMgrScript, /API_KEY=\$\{rk\}[\s\S]*systemctl is-active --quiet joif-telegram && systemctl restart joif-telegram/);
   assert.match(userMgrScript, /if is_managed_mode; then[\s\S]*close_external_api_port[\s\S]*else[\s\S]*ensure_firewall_port "\$port_input" "tcp"/);
   for (const fn of [
     'crear_usuario',
@@ -276,10 +302,24 @@ test('Audit batch: shell scripts enforce LF, managed mode guards, fail-closed up
     assert.match(head, /if is_managed_mode; then/, `${fn} debe validar is_managed_mode al inicio`);
   }
   assert.ok(userMgrScript.includes('panel.joif.net'));
-  assert.match(userMgrScript, /\[\[\s*!\s*"\$u_days"\s*=~\s*\^\[1-9\]\[0-9\]\*\$\s*\]\]/);
-  assert.match(userMgrScript, /\[\[\s*!\s*"\$u_lim"\s*=~\s*\^\[1-9\]\[0-9\]\*\$\s*\]\]/);
+  assert.match(userMgrScript, /\(\(\s*10#\$u_days\s*<\s*1\s*\)\)/);
+  assert.match(userMgrScript, /\(\(\s*10#\$u_lim\s*<\s*1\s*\)\)/);
+  assert.ok(userMgrScript.includes('u_days=$((10#$u_days))') && userMgrScript.includes('u_lim=$((10#$u_lim))'));
+  assert.match(userMgrScript, /normalize_gb_limit\(\)/);
+  assert.ok(userMgrScript.includes('^0+([1-9][0-9]*)$') && userMgrScript.includes('^0+$'));
+  assert.equal((userMgrScript.match(/u_gb=\$\(normalize_gb_limit "\$u_gb"\)/g) || []).length, 3, 'crear_usuario debe normalizar u_gb en sus 3 ramas');
+  assert.equal((userMgrScript.match(/--argjson data_limit_gb "\$u_gb"/g) || []).length, 3);
   assert.ok(userMgrScript.includes('.user.username // .username // empty'));
   assert.ok(userMgrScript.includes('quota_exhausted') && userMgrScript.includes('CUOTA') && userMgrScript.includes('[CUOTA]'));
+
+  // protocol_manager.sh & firewall_manager.sh hardening
+  assert.equal(protocolScript.includes('/tmp/badvpn.zip'), false);
+  assert.ok(protocolScript.includes('mktemp -d /tmp/joif-badvpn-XXXXXX'));
+  assert.match(protocolScript, /10#\$p_tok\s*==\s*22/);
+  assert.match(fwScript, /--status\)[\s\S]*BLOCK_SSRF:-0/);
+  const statusBlock = fwScript.slice(fwScript.indexOf('--status)'), fwScript.indexOf('*)', fwScript.indexOf('--status)')));
+  assert.match(statusBlock, /if\s+\[\s+-f\s+"\$FW_CONF"\s+\];\s+then[\s\S]*load_fw_conf[\s\S]*BLOCK_SSRF:-0[\s\S]*echo "ON"[\s\S]*exit 0/);
+  assert.match(statusBlock, /echo "OFF"[\s\S]*exit 1/);
 
   // A-02 (autolink.sh & backup_manager.sh)
   const execAuto = autolinkScript.slice(autolinkScript.indexOf('ejecutar_autolink()'), autolinkScript.indexOf('configurar_auspex_sync()'));

@@ -227,7 +227,8 @@ ensure_firewall_port() {
     fi
     if command -v ufw >/dev/null 2>&1; then
         ufw allow "${port}/${proto}" >/dev/null 2>&1 || true
-    elif command -v ip6tables >/dev/null 2>&1 && ip6tables -L INPUT -n >/dev/null 2>&1; then
+    fi
+    if command -v ip6tables >/dev/null 2>&1 && ip6tables -L INPUT -n >/dev/null 2>&1; then
         ip6tables -C INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1 \
             || ip6tables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1 \
             || true

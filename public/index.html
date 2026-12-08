@@ -294,6 +294,10 @@
         headers: { 'Authorization': 'Bearer ' + token, ...(opts.headers || {}) }
       });
       const data = await res.json().catch(() => ({}));
+      if (res.status === 403 && /contraseña inicial/i.test(String(data.error || ''))) {
+        window.location.href = 'change-password.html';
+        throw Error(data.error);
+      }
       if (res.status === 401 || (res.status === 403 && /token|acceso denegado/i.test(String(data.error || '')))) {
         logout();
         throw Error('Sesión expirada');

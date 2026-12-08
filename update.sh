@@ -47,10 +47,24 @@ if [ "$SUCCESS" = "1" ]; then
     ln -sf /root/joif-core/modules/network/firewall_manager.sh /usr/local/bin/joif-firewall
     hash -r
 
-    # Instalar dependencias nuevas de Node (ej. ws para Auspex Sync) si faltan
-    if [ ! -d /root/joif-core/node_modules/ws ] && command -v npm >/dev/null 2>&1; then
+    # Instalar o sincronizar dependencias Node si falta ws o cambió package-lock.json
+    LOCK_FILE="/root/joif-core/package-lock.json"
+    LOCK_MARK="/root/joif-core/node_modules/.joif-lock.sha256"
+    NEED_NPM_INSTALL=0
+    if [ ! -d /root/joif-core/node_modules/ws ]; then
+        NEED_NPM_INSTALL=1
+    elif [ -f "$LOCK_FILE" ] && command -v sha256sum >/dev/null 2>&1; then
+        CUR_LOCK_HASH=$(sha256sum "$LOCK_FILE" 2>/dev/null | awk '{print $1}')
+        OLD_LOCK_HASH=$(cat "$LOCK_MARK" 2>/dev/null || true)
+        [ -n "$CUR_LOCK_HASH" ] && [ "$CUR_LOCK_HASH" != "$OLD_LOCK_HASH" ] && NEED_NPM_INSTALL=1
+    fi
+    if [ "$NEED_NPM_INSTALL" = "1" ] && command -v npm >/dev/null 2>&1; then
         echo -e " \033[1;33m[*] Instalando dependencias Node actualizadas...\033[0m"
-        npm --prefix /root/joif-core install --omit=dev --no-audit --no-fund >/dev/null 2>&1 || true
+        if npm --prefix /root/joif-core install --omit=dev --no-audit --no-fund >/dev/null 2>&1; then
+            if [ -f "$LOCK_FILE" ] && [ -d /root/joif-core/node_modules ] && command -v sha256sum >/dev/null 2>&1; then
+                sha256sum "$LOCK_FILE" | awk '{print $1}' > "$LOCK_MARK" 2>/dev/null || true
+            fi
+        fi
     fi
 
     # Asegurar hardening SSH (validado con sshd -t + rollback) y límites PAM nproc
@@ -74,6 +88,12 @@ EOF
 
     # Migrar keepalive OpenSSH legado (30s/15s -> 20s x 3) con backup, validación sshd -t y rollback
     SSH_KEEPALIVE_CHANGED=0
+    ensure_trailing_newline() {
+        local f="$1"
+        if [ -s "$f" ] && [ -n "$(tail -c 1 "$f" 2>/dev/null)" ]; then
+            printf '\n' >> "$f"
+        fi
+    }
     migrate_ssh_keepalive() {
         local conf="$1"
         local old_interval="$2"
@@ -84,6 +104,7 @@ EOF
                 if grep -qE '^[[:space:]]*ClientAliveCountMax[[:space:]]+' "$conf"; then
                     sed -i -E 's/^[[:space:]]*ClientAliveCountMax[[:space:]]+.*/ClientAliveCountMax 3/' "$conf"
                 else
+                    ensure_trailing_newline "$conf"
                     echo "ClientAliveCountMax 3" >> "$conf"
                 fi
                 if sshd -t 2>/dev/null; then
@@ -97,8 +118,43 @@ EOF
     }
     migrate_ssh_keepalive "/etc/ssh/sshd_config.d/01-password-auth.conf" "30"
     migrate_ssh_keepalive "/etc/ssh/sshd_config.d/99-vpn-speed.conf" "15"
+
+    VPN_SPEED_CONF="/etc/ssh/sshd_config.d/99-vpn-speed.conf"
+    if [ -f "$VPN_SPEED_CONF" ]; then
+        SPEED_CHANGED=0
+        SPEED_BAK="${VPN_SPEED_CONF}.bak.$(date +%s).$$"
+        if cp -a "$VPN_SPEED_CONF" "$SPEED_BAK"; then
+            if grep -qE '^[[:space:]]*Ciphers[[:space:]]+chacha20-poly1305@openssh\.com,aes128-gcm@openssh\.com,aes256-gcm@openssh\.com' "$VPN_SPEED_CONF"; then
+                sed -i -E 's/^[[:space:]]*Ciphers[[:space:]]+chacha20-poly1305@openssh\.com,aes128-gcm@openssh\.com,aes256-gcm@openssh\.com/Ciphers aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com/' "$VPN_SPEED_CONF"
+                SPEED_CHANGED=1
+            fi
+            if ! grep -qE '^[[:space:]]*LoginGraceTime[[:space:]]+' "$VPN_SPEED_CONF"; then
+                ensure_trailing_newline "$VPN_SPEED_CONF"
+                echo "LoginGraceTime 20" >> "$VPN_SPEED_CONF"
+                SPEED_CHANGED=1
+            fi
+            if [ "$SPEED_CHANGED" = "1" ]; then
+                if sshd -t 2>/dev/null; then
+                    rm -f "$SPEED_BAK"
+                    SSH_KEEPALIVE_CHANGED=1
+                else
+                    mv -f "$SPEED_BAK" "$VPN_SPEED_CONF"
+                fi
+            else
+                rm -f "$SPEED_BAK"
+            fi
+        fi
+    fi
+
     if [ "$SSH_KEEPALIVE_CHANGED" = "1" ] && sshd -t 2>/dev/null; then
         systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+    fi
+
+    SYSCTL_TUNING="/etc/sysctl.d/99-vpn-tuning.conf"
+    LOWAT_RE='^([[:space:]]*)net\.ipv4\.tcp_notsent_lowat[[:space:]]*=[[:space:]]*16384([[:space:]]*(#.*)?)$'
+    if [ -f "$SYSCTL_TUNING" ] && grep -qE "$LOWAT_RE" "$SYSCTL_TUNING"; then
+        sed -i -E "s/${LOWAT_RE}/\\1net.ipv4.tcp_notsent_lowat = 32768\\2/" "$SYSCTL_TUNING"
+        sysctl -w net.ipv4.tcp_notsent_lowat=32768 >/dev/null 2>&1 || true
     fi
     if [ ! -f /etc/security/limits.d/99-joif-vpn.conf ]; then
         cat << 'EOF' > /etc/security/limits.d/99-joif-vpn.conf

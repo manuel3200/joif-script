@@ -38,6 +38,12 @@ test('real SQLite backend creates, checks and revokes a test account without acc
   const token = changePassBody.token;
   assert.ok(token);
 
+  // Reutilizar el JWT temporal inicial tras cambiar contraseña -> 403
+  const reusedInitialRes = await post('/api/auth/change-password',{newPassword:'another-strong-password-456'},initialToken);
+  assert.equal(reusedInitialRes.status, 403);
+  const reusedSlashRes = await post('/api/auth/change-password/',{newPassword:'another-strong-password-456'},initialToken);
+  assert.equal(reusedSlashRes.status, 403);
+
   assert.equal((await post('/api/users',{username:'stage2test',password:'temporary-account-123',expiration_date:'2099-01-01',max_connections:1},token)).status,201);
   const publicHealthRes = await fetch(base+'/health',{headers:{Origin:'https://evil.example'}});
   assert.equal(publicHealthRes.status,200);
@@ -293,6 +299,7 @@ test('A-02: MANAGED mode blocks user mutations with 403 while keeping GET /api/u
     ['POST', '/api/users/u1/revoke', {}],
     ['POST', '/api/users/u1/unlock', {}],
     ['POST', '/api/users/purge-demos', {}],
+    ['POST', '/api/users/u1/config', { host: 'example.invalid' }],
     ['DELETE', '/api/users/u1', undefined]
   ];
 

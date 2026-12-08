@@ -648,14 +648,15 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
             systemctl daemon-reload >/dev/null 2>&1 || true
             ;;
         --status)
-            load_fw_conf
-            if [ "${BLOCK_TORRENT:-0}" = "1" ] || [ "${BLOCK_SPAM:-0}" = "1" ] || [ -n "${CUSTOM_PORTS:-}" ] || [ -n "${CUSTOM_KEYWORDS:-}" ]; then
-                echo "ON"
-                exit 0
-            else
-                echo "OFF"
-                exit 1
+            if [ -f "$FW_CONF" ]; then
+                load_fw_conf
+                if [ "${BLOCK_TORRENT:-0}" = "1" ] || [ "${BLOCK_SPAM:-0}" = "1" ] || [ "${BLOCK_SSRF:-0}" = "1" ] || [ -n "${CUSTOM_PORTS:-}" ] || [ -n "${CUSTOM_KEYWORDS:-}" ]; then
+                    echo "ON"
+                    exit 0
+                fi
             fi
+            echo "OFF"
+            exit 1
             ;;
         *)
             show_fw_menu
