@@ -13,8 +13,9 @@ SCAN_INTERVAL=10
 MANAGED_IDLE_INTERVAL=60
 
 is_managed_mode() {
+    local env_file="${JOIF_ENV:-$ENV_PATH}"
     local op_mode="" sync_url="" node_token=""
-    if [ -f "$ENV_PATH" ]; then
+    if [ -f "$env_file" ]; then
         local k v
         while IFS='=' read -r k v || [ -n "${k:-}" ]; do
             k="${k%$'\r'}"
@@ -24,27 +25,27 @@ is_managed_mode() {
             [ -z "$k" ] && continue
             [[ "$k" == \#* ]] && continue
 
+            v="${v#"${v%%[![:space:]]*}"}"
+            v="${v%"${v##*[![:space:]]}"}"
             if [[ ${#v} -ge 2 && "${v:0:1}" == '"' && "${v: -1}" == '"' ]]; then
                 v="${v:1:${#v}-2}"
             elif [[ ${#v} -ge 2 && "${v:0:1}" == "'" && "${v: -1}" == "'" ]]; then
                 v="${v:1:${#v}-2}"
             fi
+            v="${v#"${v%%[![:space:]]*}"}"
+            v="${v%"${v##*[![:space:]]}"}"
 
             case "$k" in
                 OPERATING_MODE) op_mode="$v" ;;
                 AUSPEX_SYNC_URL) sync_url="$v" ;;
                 AUSPEX_NODE_TOKEN) node_token="$v" ;;
             esac
-        done < "$ENV_PATH"
+        done < "$env_file"
     fi
 
-    if [ "${op_mode^^}" = "MANAGED" ]; then
-        return 0
-    fi
-    if [ -n "$sync_url" ] && [ -n "$node_token" ]; then
-        return 0
-    fi
-    return 1
+    # Alineado con backend-security.js: exige AUSPEX_SYNC_URL y AUSPEX_NODE_TOKEN no vacíos
+    : "$op_mode"
+    [ -n "$sync_url" ] && [ -n "$node_token" ]
 }
 
 trim_log() {

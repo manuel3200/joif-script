@@ -87,8 +87,32 @@ set_env_val() {
     chmod 600 "$env_file" 2>/dev/null || true
 }
 
+sanitize_proxy_ports() {
+    local raw_in="$1"
+    local raw_ports clean_ports="" p_tok
+    raw_ports=$(echo "$raw_in" | tr ' ' ',' | tr -cd '0-9,')
+    IFS=',' read -ra port_arr <<< "$raw_ports"
+    for p_tok in "${port_arr[@]}"; do
+        [ -z "$p_tok" ] && continue
+        if [[ ! "$p_tok" =~ ^[0-9]+$ ]] || (( 10#$p_tok < 1 || 10#$p_tok > 65535 || 10#$p_tok == 22 )); then
+            return 1
+        fi
+        local p_num=$((10#$p_tok))
+        case ",${clean_ports}," in
+            *",${p_num},"*) ;;
+            *) clean_ports="${clean_ports:+${clean_ports},}${p_num}" ;;
+        esac
+    done
+    [ -n "$clean_ports" ] || return 1
+    echo "$clean_ports"
+}
+
 aplicar_ws_proxy() {
     local ports_csv="$1"
+    ports_csv=$(sanitize_proxy_ports "$ports_csv") || {
+        echo -e " ${red}✖ Lista de puertos inválida (rango 1-65535, distinto de 22).${plain}"
+        return 1
+    }
     local node_bin
     node_bin=$(command -v node 2>/dev/null || echo "/usr/bin/node")
 
@@ -108,6 +132,7 @@ WorkingDirectory=/root/joif-core
 ExecStart=${exec_cmd}
 Restart=always
 RestartSec=2
+TimeoutStopSec=5
 LimitNOFILE=65535
 
 [Install]
@@ -132,10 +157,11 @@ gestionar_ws_proxy() {
         local cur_ports cur_hwm cur_hwm_kb st_badge
         cur_ports=$(get_env_val "PROXY_PORTS" "80")
         cur_hwm=$(get_env_val "PROXY_HIGH_WATER_MARK" "32768")
-        if [[ ! "$cur_hwm" =~ ^[0-9]+$ ]] || [ "$cur_hwm" -lt 4096 ] || [ "$cur_hwm" -gt 1048576 ]; then
+        if [[ ! "$cur_hwm" =~ ^[0-9]+$ ]] || (( 10#$cur_hwm < 4096 || 10#$cur_hwm > 1048576 )); then
             cur_hwm="32768"
         fi
-        cur_hwm_kb=$(( cur_hwm / 1024 ))
+        cur_hwm=$((10#$cur_hwm))
+        cur_hwm_kb=$(( 10#$cur_hwm / 1024 ))
         st_badge="${red}INACTIVO${plain}"
         systemctl is-active --quiet joif-proxy 2>/dev/null && st_badge="${green}ACTIVO${plain}"
 
@@ -155,6 +181,12 @@ gestionar_ws_proxy() {
 
         case "$ws_act" in
             1)
+                local valid_cur_ports=""
+                if ! valid_cur_ports=$(sanitize_proxy_ports "$cur_ports"); then
+                    echo -e "\n  ${red}✖ PROXY_PORTS inválido en .env ('${cur_ports}'; rango 1-65535, distinto de 22). Usa [2] para corregirlo.${plain}"
+                    pause; continue
+                fi
+                cur_ports="$valid_cur_ports"
                 aplicar_ws_proxy "$cur_ports"
                 sleep 1
                 if systemctl is-active --quiet joif-proxy 2>/dev/null; then
@@ -169,22 +201,8 @@ gestionar_ws_proxy() {
                 echo -e "\n  ${gray}Puertos recomendados Cloudflare/CDN: 80, 8080, 8880, 2052, 2082${plain}"
                 echo -e "  ${gray}Escribe los puertos separados por coma (ej: 80,8080) o '80' para dejar solo el 80.${plain}"
                 read -r -p "$(echo -e "  ${green}► Puertos [${cur_ports}]: ${plain}")" new_ports
-                local raw_ports clean_ports="" p_tok
-                raw_ports=$(echo "${new_ports:-$cur_ports}" | tr ' ' ',' | tr -cd '0-9,')
-                IFS=',' read -ra port_arr <<< "$raw_ports"
-                for p_tok in "${port_arr[@]}"; do
-                    [ -z "$p_tok" ] && continue
-                    if [[ ! "$p_tok" =~ ^[0-9]+$ ]] || (( 10#$p_tok < 1 || 10#$p_tok > 65535 || 10#$p_tok == 22 )); then
-                        clean_ports=""
-                        break
-                    fi
-                    local p_num=$((10#$p_tok))
-                    case ",${clean_ports}," in
-                        *",${p_num},"*) ;;
-                        *) clean_ports="${clean_ports:+${clean_ports},}${p_num}" ;;
-                    esac
-                done
-                if [ -z "$clean_ports" ]; then
+                local clean_ports=""
+                if ! clean_ports=$(sanitize_proxy_ports "${new_ports:-$cur_ports}"); then
                     echo -e "  ${red}✖ Lista de puertos inválida (rango 1-65535, distinto de 22).${plain}"; pause; continue
                 fi
                 new_ports="$clean_ports"
@@ -199,7 +217,7 @@ gestionar_ws_proxy() {
                 echo -e "  ${green}[1]${plain} 16 KiB (16384) — mínimo consumo RAM (ideal >150 usuarios)"
                 echo -e "  ${green}[2]${plain} 32 KiB (32768) — equilibrado (recomendado)"
                 echo -e "  ${green}[3]${plain} 64 KiB (65536) — máximo throughput (ideal <100 usuarios)"
-                echo -e "  ${green}[4]${plain} Personalizado (en bytes, entre 4096 y 262144)"
+                echo -e "  ${green}[4]${plain} Personalizado (en bytes, entre 4096 y 1048576)"
                 read -r -p "$(echo -e "  ${green}► Elige opción [2]: ${plain}")" hwm_opt
                 local new_hwm=""
                 case "${hwm_opt:-2}" in
@@ -207,20 +225,21 @@ gestionar_ws_proxy() {
                     2) new_hwm="32768" ;;
                     3) new_hwm="65536" ;;
                     4)
-                        read -r -p "$(echo -e "  ${green}► Valor en bytes (4096-262144): ${plain}")" new_hwm
+                        read -r -p "$(echo -e "  ${green}► Valor en bytes (4096-1048576): ${plain}")" new_hwm
                         ;;
                     *)
                         echo -e "  ${red}✖ Opción inválida.${plain}"; pause; continue
                         ;;
                 esac
-                if [[ ! "$new_hwm" =~ ^[0-9]+$ ]] || [ "$new_hwm" -lt 4096 ] || [ "$new_hwm" -gt 262144 ]; then
-                    echo -e "  ${red}✖ Valor inválido (debe ser entre 4096 y 262144 bytes).${plain}"; pause; continue
+                if [[ ! "$new_hwm" =~ ^[0-9]+$ ]] || (( 10#$new_hwm < 4096 || 10#$new_hwm > 1048576 )); then
+                    echo -e "  ${red}✖ Valor inválido (debe ser entre 4096 y 1048576 bytes).${plain}"; pause; continue
                 fi
+                new_hwm=$((10#$new_hwm))
                 set_env_val "PROXY_HIGH_WATER_MARK" "$new_hwm"
                 systemctl restart joif-proxy 2>/dev/null || true
                 sleep 1
                 if systemctl is-active --quiet joif-proxy 2>/dev/null; then
-                    echo -e "\n  ${green}✔ PROXY_HIGH_WATER_MARK actualizado a ${new_hwm} bytes ($((new_hwm / 1024)) KiB) y joif-proxy reiniciado.${plain}"
+                    echo -e "\n  ${green}✔ PROXY_HIGH_WATER_MARK actualizado a ${new_hwm} bytes ($((10#$new_hwm / 1024)) KiB) y joif-proxy reiniciado.${plain}"
                 else
                     echo -e "\n  ${red}✖ Error al reiniciar joif-proxy.${plain}"
                 fi

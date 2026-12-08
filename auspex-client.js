@@ -66,6 +66,7 @@ function createAuspexClient({
   let messageQueue = Promise.resolve();
   let awaitingPong = false;
   let timedOutPong = false;
+  let updateRunning = false;
 
   async function loadPersistedMeta() {
     if (!db || typeof db.getConfig !== 'function') return;
@@ -242,29 +243,31 @@ function createAuspexClient({
   }
 
   async function computeIntegritySnapshot() {
-    const now = nowFn();
-    const { rows } = await db.query(
-      'SELECT username, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, max_connections, COALESCE(data_limit_bytes, 0) AS data_limit_bytes, COALESCE(entity_version, 1) AS entity_version, status FROM users'
-    );
-    // Considerar conocidas en SQLite tanto cuentas 'active' como 'quota_exhausted' vigentes
-    // para que nodeHash coincida con computeStateHashV2() de Auspex y evitar falsos positivos forenses
-    const knownRows = rows.filter((r) => {
-      const exp = Number(r.expires_at_ms) > 0 ? Number(r.expires_at_ms) : Date.parse(r.expiration_date);
-      return (r.status === 'active' || r.status === 'quota_exhausted') && Number.isFinite(exp) && exp > now;
+    return withMutex(async () => {
+      const now = nowFn();
+      const { rows } = await db.query(
+        'SELECT username, expiration_date, COALESCE(expires_at_ms, 0) AS expires_at_ms, max_connections, COALESCE(data_limit_bytes, 0) AS data_limit_bytes, COALESCE(entity_version, 1) AS entity_version, status FROM users'
+      );
+      // Considerar conocidas en SQLite tanto cuentas 'active' como 'quota_exhausted' vigentes
+      // para que nodeHash coincida con computeStateHashV2() de Auspex y evitar falsos positivos forenses
+      const knownRows = rows.filter((r) => {
+        const exp = Number(r.expires_at_ms) > 0 ? Number(r.expires_at_ms) : Date.parse(r.expiration_date);
+        return (r.status === 'active' || r.status === 'quota_exhausted') && Number.isFinite(exp) && exp > now;
+      });
+
+      const knownByLower = new Map(knownRows.map((r) => [String(r.username).toLowerCase(), r]));
+      const linuxUsers = (process.platform === 'linux' || readLinuxUsers) ? listLinuxVpnUsers() : knownRows.map((r) => r.username);
+      const linuxSet = new Set(linuxUsers.map((u) => u.toLowerCase()));
+
+      const unknownLinuxUsers = linuxUsers.filter((u) => !knownByLower.has(u.toLowerCase()));
+      const materializedActive = knownRows.filter((r) => linuxSet.has(String(r.username).toLowerCase()));
+
+      const stateHashV1 = security.computeStateHash(nodeToken, materializedActive);
+      const stateHash = typeof security.computeStateHashV2 === 'function'
+        ? security.computeStateHashV2(nodeToken, materializedActive, { syncSeq: lastSyncSeq, leaderEpoch: lastLeaderEpoch })
+        : stateHashV1;
+      return { stateHash, stateHashV1, unknownLinuxUsers, activeCount: materializedActive.length };
     });
-
-    const knownByLower = new Map(knownRows.map((r) => [String(r.username).toLowerCase(), r]));
-    const linuxUsers = (process.platform === 'linux' || readLinuxUsers) ? listLinuxVpnUsers() : knownRows.map((r) => r.username);
-    const linuxSet = new Set(linuxUsers.map((u) => u.toLowerCase()));
-
-    const unknownLinuxUsers = linuxUsers.filter((u) => !knownByLower.has(u.toLowerCase()));
-    const materializedActive = knownRows.filter((r) => linuxSet.has(String(r.username).toLowerCase()));
-
-    const stateHashV1 = security.computeStateHash(nodeToken, materializedActive);
-    const stateHash = typeof security.computeStateHashV2 === 'function'
-      ? security.computeStateHashV2(nodeToken, materializedActive, { syncSeq: lastSyncSeq, leaderEpoch: lastLeaderEpoch })
-      : stateHashV1;
-    return { stateHash, stateHashV1, unknownLinuxUsers, activeCount: materializedActive.length };
   }
 
   function sendJson(obj) {
@@ -502,7 +505,7 @@ function createAuspexClient({
     await withMutex(async () => {
       // Leer estado actual de SQLite primero para preservar quota_exhausted sin desbloquear en bucle
       const existingDb = await db.query(
-        'SELECT id, username, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes, status FROM users'
+        'SELECT id, username, COALESCE(bytes_used, 0) AS bytes_used, COALESCE(data_limit_bytes, 0) AS data_limit_bytes, COALESCE(entity_version, 1) AS entity_version, status FROM users'
       );
       const existingByLower = new Map(existingDb.rows.map((r) => [String(r.username).toLowerCase(), r]));
       const keepQuotaExhaustedSet = new Set();
@@ -582,10 +585,14 @@ function createAuspexClient({
         const prev = existingByLower.get(lower);
         const nextStatus = keepQuotaExhaustedSet.has(lower) ? 'quota_exhausted' : 'active';
         if (prev) {
+          const shouldClearLock = u.entityVersion > (Number(prev.entity_version) || 0);
           await db.query(
-            'UPDATE users SET password = ?, hwid = ?, expiration_date = ?, expires_at_ms = ?, max_connections = ?, data_limit_bytes = ?, user_id = ?, entity_version = ?, tier = ?, status = ? WHERE id = ?',
+            `UPDATE users SET password = ?, hwid = ?, expiration_date = ?, expires_at_ms = ?, max_connections = ?, data_limit_bytes = ?, user_id = ?, entity_version = ?, tier = ?, status = ?${shouldClearLock ? ', multilogin_locked_until_ms = 0' : ''} WHERE id = ?`,
             [u.passHash, u.hwid, expIso, u.expMs, u.maxConn, u.quotaBytes, u.userId, u.entityVersion, u.tier, nextStatus, prev.id]
           );
+          if (shouldClearLock && typeof security.clearMultiloginLock === 'function') {
+            security.clearMultiloginLock(u.username);
+          }
         } else {
           await db.query(
             'INSERT INTO users (username, password, hwid, alias, expiration_date, expires_at_ms, max_connections, data_limit_bytes, user_id, entity_version, tier, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -594,13 +601,14 @@ function createAuspexClient({
         }
         recordTombstone(u.userId, u.username, u.entityVersion);
       }
+
+      if (typeof msg.sync_seq === 'number' && Number.isFinite(msg.sync_seq) && msg.sync_seq >= 0) {
+        lastSyncSeq = msg.sync_seq;
+      }
+      await persistTombstones();
+      await refreshLease(now, { unlockLinuxOnRecovery: false });
     });
 
-    if (typeof msg.sync_seq === 'number' && Number.isFinite(msg.sync_seq) && msg.sync_seq >= 0) {
-      lastSyncSeq = msg.sync_seq;
-    }
-    await persistTombstones();
-    await refreshLease(now, { unlockLinuxOnRecovery: false });
     await sendHeartbeat();
   }
 
@@ -608,7 +616,6 @@ function createAuspexClient({
     const now = nowFn();
     const action = String(msg.action || 'UPSERT').toUpperCase();
     const rawUser = msg.user || {};
-    const uname = security.linuxName(rawUser.username);
     const incomingVer = Math.max(1, Number(rawUser.entity_version) || 1);
     const incomingUserId = rawUser.user_id ? String(rawUser.user_id).trim() : null;
 
@@ -616,6 +623,7 @@ function createAuspexClient({
     let ackUserId = incomingUserId;
 
     try {
+      const uname = security.linuxName(rawUser.username);
       await withMutex(async () => {
         // Paso 1: Validar sync_seq >= lastSyncSeq dentro del flujo serializado (anti-reorden / anti-resurrección)
         if (typeof msg.sync_seq === 'number' && msg.sync_seq < lastSyncSeq) {
@@ -816,10 +824,25 @@ function createAuspexClient({
       case 'KICK_USER':
         await applyKickUser(msg);
         return { ok: true, handled: 'KICK_USER' };
-      case 'TRIGGER_UPDATE':
+      case 'TRIGGER_UPDATE': {
         // Estrictamente /usr/local/bin/joif-update sin aceptar argumentos ni URLs externas
-        await triggerUpdateExec();
+        if (!updateRunning) {
+          updateRunning = true;
+          try {
+            Promise.resolve(triggerUpdateExec())
+              .catch((err) => {
+                console.error('[AUSPEX] Error ejecutando actualización:', err && err.message ? err.message : err);
+              })
+              .finally(() => {
+                updateRunning = false;
+              });
+          } catch (err) {
+            updateRunning = false;
+            console.error('[AUSPEX] Error iniciando actualización:', err && err.message ? err.message : err);
+          }
+        }
         return { ok: true, handled: 'TRIGGER_UPDATE' };
+      }
       default:
         return { ok: true, handled: 'IGNORED' };
     }
@@ -906,14 +929,20 @@ function createAuspexClient({
       }, heartbeatIntervalMs);
       if (typeof hbTimer.unref === 'function') hbTimer.unref();
 
+      let presenceBusy = false;
       presenceTimer = setInterval(async () => {
+        if (presenceBusy || ws !== socket || socket.readyState !== 1) return;
+        presenceBusy = true;
         try {
           const sessions = await getLiveSessions();
           const key = sessions.map((s) => `${s.username}:${s.pid}`).sort().join(',');
           if (key !== lastSessionKey) {
             await sendHeartbeat(sessions);
           }
-        } catch (_) {}
+        } catch (_) {
+        } finally {
+          presenceBusy = false;
+        }
       }, presenceCheckMs);
       if (typeof presenceTimer.unref === 'function') presenceTimer.unref();
 

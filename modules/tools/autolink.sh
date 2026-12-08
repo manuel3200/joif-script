@@ -191,7 +191,8 @@ EOF
 }
 
 configurar_auspex_sync() {
-    local env_file="/root/joif-core/.env"
+    local env_file="${JOIF_ENV:-/root/joif-core/.env}"
+    local db_file="${JOIF_DB:-/root/joif-core/database.sqlite}"
     touch "$env_file"
     chmod 600 "$env_file" 2>/dev/null || true
 
@@ -270,16 +271,35 @@ configurar_auspex_sync() {
             pause
             ;;
         2)
+            # Detener joif antes de modificar SQLite para evitar carreras con auspex-client.js
+            systemctl stop joif 2>/dev/null || true
             sed -i '/^AUSPEX_SYNC_URL=/d;/^AUSPEX_STANDBY_URL=/d;/^AUSPEX_SERVER_ID=/d;/^AUSPEX_NODE_TOKEN=/d;/^OPERATING_MODE=/d' "$env_file"
-            # Limpiar claves de lease Auspex en SQLite para no dejar usuarios bloqueados al volver a STANDALONE
-            if [ -f "/root/joif-core/database.sqlite" ] && command -v sqlite3 >/dev/null 2>&1; then
-                sqlite3 -cmd ".timeout 5000" "/root/joif-core/database.sqlite" \
+            # Limpiar claves de lease Auspex y desbloquear cuentas activas (UID 1000..65533) al volver a STANDALONE
+            if [ -f "$db_file" ] && command -v sqlite3 >/dev/null 2>&1; then
+                sqlite3 -cmd ".timeout 5000" "$db_file" \
                     "DELETE FROM admin_config WHERE key IN ('auspex_lease_expired', 'auspex_auth_lease_expires_at');" 2>/dev/null || true
+                local active_u active_uid
+                while IFS= read -r active_u; do
+                    active_u="${active_u%$'\r'}"
+                    [ -z "$active_u" ] && continue
+                    case "${active_u,,}" in
+                        root|ubuntu|opc|debian|admin|nobody|sshd|systemd-network|www-data|postgres|mysql|daemon|bin|sys) continue ;;
+                    esac
+                    active_uid=$(getent passwd "$active_u" 2>/dev/null | cut -d: -f3)
+                    if [[ "$active_uid" =~ ^[0-9]+$ ]] && (( 10#$active_uid >= 1000 && 10#$active_uid <= 65533 )); then
+                        usermod -U -- "$active_u" 2>/dev/null || true
+                    fi
+                done < <(sqlite3 -cmd ".timeout 5000" "$db_file" "SELECT username FROM users WHERE status = 'active';" 2>/dev/null)
             fi
             local standalone_api_port
             standalone_api_port=$(get_api_port)
             reopen_external_api_port "${standalone_api_port:-3000}"
-            systemctl restart joif joif-proxy 2>/dev/null || true
+            if [ -f /etc/systemd/system/joif-limitador.service ] || systemctl list-unit-files joif-limitador.service 2>/dev/null | grep -q '^joif-limitador\.service'; then
+                systemctl enable joif-limitador >/dev/null 2>&1 || true
+                systemctl start joif-limitador >/dev/null 2>&1 || true
+            fi
+            systemctl restart joif 2>/dev/null || systemctl start joif 2>/dev/null || true
+            systemctl restart joif-proxy 2>/dev/null || true
             systemctl is-active --quiet joif-telegram && systemctl restart joif-telegram 2>/dev/null || true
             echo -e "\n  ${yellow}● Nodo restaurado a modo STANDALONE autónomo.${plain}"
             pause

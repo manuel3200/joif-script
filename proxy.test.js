@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
-const { createProxyServer, parseTarget, parsePorts, resolveHighWaterMark } = require('./proxy');
+const { createProxyServer, createShutdown, parseTarget, parsePorts, resolveHighWaterMark } = require('./proxy');
 
 test('parseTarget extracts valid local ports and falls back safely', () => {
   assert.equal(parseTarget('127.0.0.1:22', 22), 22);
@@ -727,4 +727,93 @@ test('B-03: createProxyServer({ db: null, managed: false }) does not instantiate
   const pWithDefaultDb = isolatedProxyMod.createProxyServer({ sshPort: 22, managed: false });
   pWithDefaultDb.close();
   assert.equal(globalThis.__proxyB03DbLoaded, true, 'cuando db es undefined debe cargar ./db');
+});
+
+test('proxy shutdown closes listeners and destroys active tunnel sockets quickly without hanging', async (t) => {
+  const sshSockets = [];
+  const mockSsh = net.createServer((sock) => {
+    sshSockets.push(sock);
+    sock.setKeepAlive(true, 15000);
+    sock.write('SSH-2.0-OpenSSH_KeepAlive\r\n');
+    sock.on('data', (d) => sock.write(d));
+  });
+  const sshPort = await new Promise((res) => mockSsh.listen(0, '127.0.0.1', () => res(mockSsh.address().port)));
+
+  const proxy = createProxyServer({ db: null, sshPort, managed: false });
+  const proxyPort = await new Promise((res) => proxy.listen(0, '127.0.0.1', () => res(proxy.address().port)));
+  t.after(() => {
+    try { proxy.close(); } catch (_) {}
+    try { mockSsh.close(); } catch (_) {}
+    for (const s of sshSockets) { try { s.destroy(); } catch (_) {} }
+  });
+
+  // 1. Conexión normal se registra en activeSockets y se elimina al cerrar
+  const transient = net.createConnection({ port: proxyPort, host: '127.0.0.1' });
+  let transientData = '';
+  transient.on('data', (d) => { transientData += d.toString(); });
+  await new Promise((res) => transient.on('connect', res));
+  transient.write('GET / HTTP/1.1\r\nHost: bug.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+  await new Promise((res) => {
+    const wait = () => (transientData.includes('SSH-2.0-OpenSSH_KeepAlive') ? res() : setTimeout(wait, 10));
+    wait();
+  });
+  assert.equal(proxy.activeSockets.size, 1);
+  transient.destroy();
+  await new Promise((res) => {
+    const wait = () => (proxy.activeSockets.size === 0 ? res() : setTimeout(wait, 10));
+    wait();
+  });
+  assert.equal(proxy.activeSockets.size, 0);
+
+  // 2. Abrir túnel SSH activo con keepalive y verificar shutdown rápido sin colgar
+  const client = net.createConnection({ port: proxyPort, host: '127.0.0.1' });
+  let clientClosed = false;
+  let tunnelData = '';
+  const closedPromise = new Promise((resolve) => {
+    client.on('close', () => { clientClosed = true; resolve(); });
+  });
+  client.on('data', (d) => { tunnelData += d.toString(); });
+  await new Promise((res) => client.on('connect', res));
+  client.write('GET / HTTP/1.1\r\nHost: bug.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+
+  await new Promise((res) => {
+    const wait = () => (tunnelData.includes('SSH-2.0-OpenSSH_KeepAlive') ? res() : setTimeout(wait, 10));
+    wait();
+  });
+  assert.equal(proxy.activeSockets.size, 1);
+
+  let exitCode = null;
+  const startedAt = Date.now();
+  const exited = new Promise((resolve) => {
+    const shutdown = createShutdown([proxy], {
+      exit: (code) => {
+        exitCode = code;
+        resolve();
+      },
+      forceTimeoutMs: 2000
+    });
+    shutdown();
+  });
+
+  await Promise.all([exited, closedPromise]);
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(exitCode, 0);
+  assert.equal(clientClosed, true);
+  assert.equal(proxy.activeSockets.size, 0);
+  assert.ok(elapsedMs < 1000, `shutdown tardó demasiado (${elapsedMs}ms)`);
+
+  // Verificar también fallback timer si un servidor no responde al callback de close()
+  let fallbackCode = null;
+  const hungServer = { close() {}, activeSockets: new Set() };
+  await new Promise((resolve) => {
+    const shutdownFallback = createShutdown([hungServer], {
+      exit: (code) => {
+        fallbackCode = code;
+        resolve();
+      },
+      forceTimeoutMs: 40
+    });
+    shutdownFallback();
+  });
+  assert.equal(fallbackCode, 0);
 });

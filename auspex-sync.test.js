@@ -1507,9 +1507,9 @@ test('Regresión Auspex: SYNC_DELTA UPSERT preserva quota_exhausted, handleTelem
   assert.equal(dbRows.has('v_quota_user'), true, 'SYNC_SNAPSHOT malformado no debe borrar usuarios locales');
 });
 
-test('SYNC_DELTA recovery after leaseExpired unlocks all active Linux accounts, not only the delta user', async () => {
+test('SYNC_DELTA recovery after leaseExpired unlocks all active Linux accounts, not only the delta user', async (t) => {
   let simNow = Date.parse('2026-12-06T12:00:00Z');
-  const meta = new Map([['auspex_last_leader_epoch', '1'], ['auspex_last_sync_seq', '1']]);
+  const meta = new Map([['auspex_leader_epoch', '1'], ['auspex_sync_seq', '1']]);
   const dbRows = new Map([
     ['v_user1', {
       id: 1, user_id: 'u1', entity_version: 1, username: 'v_user1',
@@ -1554,6 +1554,7 @@ test('SYNC_DELTA recovery after leaseExpired unlocks all active Linux accounts, 
     readLinuxUsers: () => ['v_user1', 'v_user2'],
     nowFn: () => simNow
   });
+  t.after(() => client.stop());
   await client.start();
   await client.handleMessage(JSON.stringify({
     type: 'SYNC_SNAPSHOT',
@@ -1590,5 +1591,191 @@ test('SYNC_DELTA recovery after leaseExpired unlocks all active Linux accounts, 
   assert.equal(client.isLeaseExpired(), false);
   assert.ok(cmds.some((c) => c.includes('usermod -U -- v_user1')));
   assert.ok(cmds.some((c) => c.includes('usermod -U -- v_user2')), 'Debe desbloquear tambien al resto de usuarios active tras leaseExpired');
-  client.stop();
+});
+
+test('SYNC_DELTA con username inválido emite SYNC_ACK applied:false y SYNC_SNAPSHOT desbloquea multilogin_locked_until_ms al subir entity_version', async (t) => {
+  const os = require('node:os');
+  const path = require('node:path');
+  const sqlite3 = require('sqlite3');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'joif-snap-unlock-'));
+  const sqliteFile = path.join(dir, 'test.sqlite');
+  const rawDb = new sqlite3.Database(sqliteFile);
+  const runSql = (sql, params = []) => new Promise((resolve, reject) => {
+    if (sql.trim().toUpperCase().startsWith('SELECT')) {
+      rawDb.all(sql, params, (err, rows) => (err ? reject(err) : resolve({ rows, rowCount: rows.length })));
+    } else {
+      rawDb.run(sql, params, function (err) {
+        if (err) reject(err);
+        else resolve({ changes: this.changes, lastID: this.lastID, rowCount: this.changes });
+      });
+    }
+  });
+  await runSql(`
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT NOT NULL UNIQUE,
+      password TEXT NOT NULL,
+      hwid TEXT,
+      alias TEXT,
+      expiration_date TEXT NOT NULL,
+      expires_at_ms INTEGER DEFAULT 0,
+      max_connections INTEGER DEFAULT 1,
+      bytes_used INTEGER DEFAULT 0,
+      data_limit_bytes INTEGER DEFAULT 0,
+      user_id TEXT,
+      entity_version INTEGER DEFAULT 1,
+      tier TEXT DEFAULT 'VIP',
+      multilogin_locked_until_ms INTEGER DEFAULT 0,
+      status TEXT DEFAULT 'active'
+    )
+  `);
+
+  const fixedNow = 1700000000000;
+  const futureMs = fixedNow + 86400000;
+  const uname = 'v_snaplock0123456789abcd';
+  await runSql(
+    "INSERT INTO users (username, password, hwid, alias, expiration_date, expires_at_ms, max_connections, user_id, entity_version, tier, multilogin_locked_until_ms, status) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 2, 'VIP', ?, 'active')",
+    [uname, SAMPLE_SHA512, 'HWID-SNAP-1', uname, new Date(futureMs).toISOString(), futureMs, 'vip:snaplock', fixedNow + 300000]
+  );
+  security.setMultiloginLock(uname, 300000, fixedNow);
+
+  const configMap = new Map();
+  const realDb = {
+    query: runSql,
+    async getConfig(k, d) { return configMap.has(k) ? configMap.get(k) : d; },
+    async setConfig(k, v) { configMap.set(k, String(v)); }
+  };
+  const sent = [];
+  class CaptureWs {
+    constructor() { this.readyState = 1; }
+    on() {}
+    send(raw) { sent.push(JSON.parse(raw)); }
+    close() { this.readyState = 3; }
+  }
+
+  let releaseUpdate;
+  let updateStarted = false;
+  const client = createAuspexClient({
+    db: realDb,
+    env: { AUSPEX_SYNC_URL: 'ws://127.0.0.1:1', AUSPEX_NODE_TOKEN: 'tok-snaplock', AUSPEX_SERVER_ID: 'vip-cl-03' },
+    WebSocketCtor: CaptureWs,
+    readLinuxUsers: () => [uname],
+    system: async () => '',
+    execUpdate: () => new Promise((resolve) => {
+      updateStarted = true;
+      releaseUpdate = resolve;
+    }),
+    nowFn: () => fixedNow
+  });
+  t.after(async () => {
+    if (releaseUpdate) releaseUpdate();
+    client.stop();
+    security.clearMultiloginLock(uname);
+    await new Promise((resolve) => rawDb.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await client.start();
+
+  // 1. SYNC_DELTA con username inválido emite SYNC_ACK applied:false
+  await assert.rejects(
+    () => client.handleMessage(JSON.stringify({
+      type: 'SYNC_DELTA',
+      action: 'UPSERT',
+      event_id: 'evt-bad-uname',
+      leader_epoch: 1,
+      server_time_ms: fixedNow,
+      sync_seq: 1,
+      user: {
+        user_id: 'vip:bad',
+        username: 'bad;rm -rf /',
+        pass_sha512: SAMPLE_SHA512,
+        entity_version: 1,
+        expires_at_ms: futureMs,
+        status: 'active'
+      }
+    })),
+    /Nombre de cuenta Linux inválido/
+  );
+  const badAck = sent.find((m) => m.type === 'SYNC_ACK' && m.event_id === 'evt-bad-uname');
+  assert.ok(badAck, 'Debe emitir SYNC_ACK para username inválido');
+  assert.equal(badAck.applied, false);
+  assert.equal(badAck.user_id, 'vip:bad');
+  assert.match(badAck.error, /Nombre de cuenta Linux inválido/);
+
+  // 2. SYNC_SNAPSHOT con misma entity_version (2) NO limpia el bloqueo multilogin
+  await client.handleMessage(JSON.stringify({
+    type: 'SYNC_SNAPSHOT',
+    leader_epoch: 1,
+    server_time_ms: fixedNow,
+    sync_seq: 2,
+    users: [{
+      user_id: 'vip:snaplock',
+      username: uname,
+      pass_sha512: SAMPLE_SHA512,
+      hwid: 'HWID-SNAP-1',
+      tier: 'VIP',
+      entity_version: 2,
+      expires_at_ms: futureMs,
+      max_connections: 1,
+      quota_bytes: 0,
+      status: 'active'
+    }]
+  }));
+  const stillLockedRow = await realDb.query('SELECT multilogin_locked_until_ms FROM users WHERE username = ?', [uname]);
+  assert.equal(stillLockedRow.rows[0].multilogin_locked_until_ms, fixedNow + 300000);
+  assert.equal(security.isMultiloginLocked(uname, fixedNow + 1000), true);
+
+  // 3. SYNC_SNAPSHOT con entity_version mayor (3 > 2) limpia multilogin_locked_until_ms = 0 y el bloqueo en RAM
+  await client.handleMessage(JSON.stringify({
+    type: 'SYNC_SNAPSHOT',
+    leader_epoch: 1,
+    server_time_ms: fixedNow,
+    sync_seq: 3,
+    users: [{
+      user_id: 'vip:snaplock',
+      username: uname,
+      pass_sha512: SAMPLE_SHA512,
+      hwid: 'HWID-SNAP-2',
+      tier: 'VIP',
+      entity_version: 3,
+      expires_at_ms: futureMs,
+      max_connections: 1,
+      quota_bytes: 0,
+      status: 'active'
+    }]
+  }));
+  const unlockedRow = await realDb.query('SELECT multilogin_locked_until_ms, hwid FROM users WHERE username = ?', [uname]);
+  assert.equal(unlockedRow.rows[0].multilogin_locked_until_ms, 0);
+  assert.equal(unlockedRow.rows[0].hwid, 'HWID-SNAP-2');
+  assert.equal(security.isMultiloginLocked(uname, fixedNow + 1000), false);
+
+  // 4. TRIGGER_UPDATE desacoplado no bloquea messageQueue para mensajes posteriores
+  const updateRes = await client.handleMessage(JSON.stringify({
+    type: 'TRIGGER_UPDATE',
+    leader_epoch: 1,
+    server_time_ms: fixedNow
+  }));
+  assert.equal(updateRes.ok, true);
+  assert.equal(updateStarted, true);
+  const deltaWhileUpdating = await client.handleMessage(JSON.stringify({
+    type: 'SYNC_DELTA',
+    action: 'UPSERT',
+    event_id: 'evt-while-updating',
+    leader_epoch: 1,
+    server_time_ms: fixedNow,
+    sync_seq: 4,
+    user: {
+      user_id: 'vip:snaplock',
+      username: uname,
+      pass_sha512: SAMPLE_SHA512,
+      hwid: 'HWID-SNAP-3',
+      tier: 'VIP',
+      entity_version: 4,
+      expires_at_ms: futureMs,
+      max_connections: 2,
+      status: 'active'
+    }
+  }));
+  assert.equal(deltaWhileUpdating.ok, true);
+  releaseUpdate();
 });

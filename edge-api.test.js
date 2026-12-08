@@ -162,6 +162,25 @@ test('real SQLite backend creates, checks and revokes a test account without acc
   assert.equal(statusM06.revoked_users, 1);
   assert.equal(statusM06.quota_exhausted_users, 1);
   assert.equal(statusM06.expired_users, 1);
+
+  // Fallback expires_at_ms = 0 en /check usa expiration_date (vigente incluido, vencido excluido)
+  const rawDb2 = new sqlite3.Database(path.join(dir, 'database.sqlite'));
+  const execSql2 = (sql, params = []) => new Promise((resolve, reject) => rawDb2.run(sql, params, (e) => (e ? reject(e) : resolve())));
+  await execSql2(
+    "INSERT INTO users (username, password, hwid, alias, expiration_date, expires_at_ms, max_connections, status) VALUES (?, ?, ?, ?, ?, 0, 1, 'active')",
+    ['legacy_active_zero_ms', 'pass5', null, 'leg5', futureIso]
+  );
+  await execSql2(
+    "INSERT INTO users (username, password, hwid, alias, expiration_date, expires_at_ms, max_connections, status) VALUES (?, ?, ?, ?, ?, 0, 1, 'active')",
+    ['legacy_expired_zero_ms', 'pass6', null, 'leg6', '2020-01-01T00:00:00.000Z']
+  );
+  await new Promise((resolve) => rawDb2.close(resolve));
+
+  const activeListZero = await (await fetch(base + '/check', { headers: { Authorization: 'Bearer ' + token } })).json();
+  assert.ok(activeListZero.includes('legacy_active_zero_ms'));
+  assert.ok(!activeListZero.includes('legacy_expired_zero_ms'));
+  assert.equal((await fetch(base + '/check/legacy_active_zero_ms')).status, 200);
+  assert.equal((await fetch(base + '/check/legacy_expired_zero_ms')).status, 403);
 });
 
 test('VPS-15: server.js in MANAGED mode blocks local web panel routes with 403 while keeping /health, /check/:id and authenticated API intact', async (t) => {
@@ -373,7 +392,176 @@ test('A-04 & M-05: joif.js supports JOIF_CONFIG_KEY (32-byte UTF-8 / 64-char hex
   const longPatch = security.validateUserPatch({ hwid: hwid64 }, existing);
   assert.equal(longPatch.hwid, hwid64);
   assert.equal(longPatch.nativeUsername, security.deriveHwidUsername(hwid64));
+  assert.throws(() => security.validateUserPatch({ hwid: 'bad hwid!' }, existing));
   assert.throws(() => security.validateUserPatch({ hwid: 'a'.repeat(129) }, existing), /HWID inválido/);
   assert.throws(() => security.validateUserPatch({ hwid: 'bad;hwid' }, existing), /HWID inválido/);
+});
+
+test('server.js serializes POST /api/users, rejects interactive OS shells, uses sendInternalError on /config, and caches /api/system/status probes', async () => {
+  const vm = require('node:vm');
+  const security = require('./backend-security');
+  const routes = new Map();
+  const app = {
+    use() {},
+    disable() {},
+    listen() {},
+    post(r, ...h) { for (const k of [r].flat()) routes.set('POST ' + k, h.at(-1)); },
+    patch(r, ...h) { for (const k of [r].flat()) routes.set('PATCH ' + k, h.at(-1)); },
+    get(r, ...h) { for (const k of [r].flat()) routes.set('GET ' + k, h.at(-1)); },
+    delete(r, ...h) { for (const k of [r].flat()) routes.set('DELETE ' + k, h.at(-1)); }
+  };
+
+  const storedUsers = [];
+  const commands = [];
+  let failConfigEncrypt = false;
+  let sysProbeCalls = 0;
+  const linuxPasswd = new Map([
+    ['os_bash_user', 'os_bash_user:x:1005:1005::/home/os_bash_user:/bin/bash'],
+    ['os_nologin_user', 'os_nologin_user:x:1006:1006::/nonexistent:/usr/sbin/nologin']
+  ]);
+
+  const db = {
+    async query(sql, params = []) {
+      const s = sql.trim();
+      if (s.startsWith('SELECT id FROM users')) {
+        const u = String(params[0] || '').toLowerCase();
+        const h = String(params[1] || '').toLowerCase();
+        const matches = storedUsers.filter((r) => r.username.toLowerCase() === u || (r.hwid && r.hwid.toLowerCase() === h));
+        return { rows: matches.map((m) => ({ id: m.id })), rowCount: matches.length };
+      }
+      if (s.startsWith('SELECT username, password, hwid, status, expiration_date FROM users')) {
+        return {
+          rows: [{
+            username: 'activeuser',
+            password: 'plain-password-123',
+            hwid: null,
+            status: 'active',
+            expiration_date: '2099-01-01T00:00:00.000Z'
+          }],
+          rowCount: 1
+        };
+      }
+      if (s.startsWith('SELECT status, expiration_date')) {
+        return { rows: storedUsers, rowCount: storedUsers.length };
+      }
+      if (s.startsWith('INSERT INTO users')) {
+        const id = storedUsers.length + 1;
+        storedUsers.push({
+          id,
+          username: params[0],
+          password: params[1],
+          expiration_date: params[2],
+          expires_at_ms: params[3],
+          max_connections: params[4],
+          hwid: params[5],
+          alias: params[6],
+          data_limit_bytes: params[7],
+          status: 'active',
+          bytes_used: 0
+        });
+        return { lastID: id, rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+  };
+
+  const dependencies = {
+    express: () => app,
+    cors: () => () => {},
+    'node:crypto': require('node:crypto'),
+    './db': db,
+    path: require('node:path'),
+    jsonwebtoken: {},
+    dotenv: { config() {} },
+    './joif': {
+      encrypt(cfg) {
+        if (failConfigEncrypt) throw new Error('secret key failure details');
+        return require('./joif').encrypt(cfg);
+      }
+    },
+    './account-reconciler': { startReconciler() {} },
+    './backend-security': {
+      ...security,
+      sessionSecret: () => 'test-secret-server-fixes-'.repeat(2),
+      linuxMutex: security.createLinuxMutex(),
+      async run(file, args, input) {
+        commands.push({ file, args, input });
+        if (file === 'sudo' && args.includes('useradd')) {
+          const uname = args[args.length - 1];
+          if (linuxPasswd.has(uname)) {
+            const err = new Error('useradd: user exists');
+            err.exitCode = 9;
+            throw err;
+          }
+          await new Promise((r) => setTimeout(r, 15));
+          return '';
+        }
+        if (file === 'getent' && args[0] === 'passwd') {
+          const uname = args[1];
+          if (linuxPasswd.has(uname)) return linuxPasswd.get(uname);
+          const err = new Error('not found');
+          err.exitCode = 2;
+          throw err;
+        }
+        if (file === 'ps' || file === 'systemctl' || file === 'sysctl' || file === 'iptables') {
+          sysProbeCalls++;
+          if (file === 'sysctl') return 'bbr\n';
+          return '';
+        }
+        return '';
+      }
+    }
+  };
+  dependencies.express.json = () => () => {};
+  dependencies.express.static = () => () => {};
+
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8'), {
+    require: (n) => dependencies[n],
+    __dirname,
+    process: { platform: 'linux', env: {} },
+    console: { log() {}, error() {} },
+    setTimeout() {}
+  });
+
+  const call = async (key, req = {}) => {
+    const res = { statusCode: 200, status(n) { this.statusCode = n; return this; }, set() { return this; }, json(b) { this.body = b; return this; } };
+    await routes.get(key)({ body: {}, headers: {}, params: {}, ...req }, res);
+    return res;
+  };
+
+  // 1. Altas concurrentes case-insensitive serializadas en withLinuxMutex: 1ª crea (201), 2ª devuelve 409 sin tocar Linux
+  const [c1, c2] = await Promise.all([
+    call('POST /api/users', { body: { username: 'RaceUser', password: 'strong-password-1', expiration_date: '2099-01-01', max_connections: 1 } }),
+    call('POST /api/users', { body: { username: 'raceuser', password: 'strong-password-2', expiration_date: '2099-01-01', max_connections: 1 } })
+  ]);
+  assert.deepEqual([c1.statusCode, c2.statusCode].sort((a, b) => a - b), [201, 409]);
+  assert.equal(commands.filter((c) => c.args.includes('chpasswd') && c.input.toLowerCase().startsWith('raceuser:')).length, 1);
+
+  // 2. Cuenta OS existente con shell interactivo /bin/bash rechazada con 403; /usr/sbin/nologin admitida
+  const bashRes = await call('POST /api/users', { body: { username: 'os_bash_user', password: 'strong-password-3', expiration_date: '2099-01-01' } });
+  assert.equal(bashRes.statusCode, 403);
+  assert.ok(!commands.some((c) => c.args.includes('chpasswd') && String(c.input).startsWith('os_bash_user:')));
+
+  const nologinRes = await call('POST /api/users', { body: { username: 'os_nologin_user', password: 'strong-password-4', expiration_date: '2099-01-01' } });
+  assert.equal(nologinRes.statusCode, 201);
+
+  // 3. Error en /api/users/:username/config usa sendInternalError con código ERR-XXXXXX sin filtrar detalle interno
+  failConfigEncrypt = true;
+  const cfgErrRes = await call('POST /api/users/:username/config', { params: { username: 'activeuser' }, body: { host: 'vpn.example.invalid' } });
+  assert.equal(cfgErrRes.statusCode, 500);
+  assert.match(cfgErrRes.body.code, /^ERR-[0-9A-F]{6}$/);
+  assert.equal(cfgErrRes.body.error, 'Error interno del servidor.');
+  assert.ok(!JSON.stringify(cfgErrRes.body).includes('secret key failure details'));
+
+  // 4. GET /api/system/status cachea las sondas OS durante 5s
+  const sys1 = await call('GET /api/system/status');
+  assert.equal(sys1.statusCode, 200);
+  assert.equal(sys1.body.services.bbr, true);
+  assert.equal(sys1.body.services.firewall, true);
+  const probesAfterFirst = sysProbeCalls;
+  assert.ok(probesAfterFirst > 0);
+  const sys2 = await call('GET /api/system/status');
+  assert.equal(sys2.statusCode, 200);
+  assert.equal(sysProbeCalls, probesAfterFirst, 'Segunda llamada dentro de 5s debe reutilizar caché de sondas OS');
 });
 

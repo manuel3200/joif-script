@@ -24,11 +24,15 @@ managed_mode_blocked_notice() {
 }
 
 normalize_gb_limit() {
-    local val="${1:-0}"
-    [ -z "$val" ] && val="0"
+    local val="${1:-}"
+    val="${val//$'\r'/}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    [ -z "$val" ] && { echo "0"; return 0; }
+    val="${val//,/.}"
+    [[ "$val" == .* ]] && val="0${val}"
     if [[ ! "$val" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-        echo "0"
-        return 0
+        return 1
     fi
     local int_part="${val%%.*}"
     local frac_part=""
@@ -39,6 +43,7 @@ normalize_gb_limit() {
         int_part="0"
     fi
     echo "${int_part}${frac_part}"
+    return 0
 }
 
 crear_usuario() {
@@ -81,7 +86,9 @@ crear_usuario() {
             fi
             u_lim=$((10#$u_lim))
             read -r -p "$(echo -e "${white}Límite de datos en GB [Enter = 0 Ilimitado]: ${plain}")" u_gb
-            u_gb=$(normalize_gb_limit "$u_gb")
+            if ! u_gb=$(normalize_gb_limit "$u_gb"); then
+                echo -e "${red}✖ Límite de datos en GB inválido (usa número >= 0, ej: 0, 10 o 10.5).${plain}"; sleep 1; return
+            fi
 
             local exp_iso
             exp_iso=$(date -d "+${u_days} days" --iso-8601=seconds)
@@ -102,7 +109,9 @@ crear_usuario() {
             [ -z "$d_suf" ] && d_suf="$(date +%H%M%S)"
             [[ "$d_suf" != demo-* ]] && d_suf="demo-${d_suf}"
             read -r -p "$(echo -e "${white}Límite de datos en GB [Enter = 0 Ilimitado]: ${plain}")" u_gb
-            u_gb=$(normalize_gb_limit "$u_gb")
+            if ! u_gb=$(normalize_gb_limit "$u_gb"); then
+                echo -e "${red}✖ Límite de datos en GB inválido (usa número >= 0, ej: 0, 10 o 10.5).${plain}"; sleep 1; return
+            fi
 
             local d_pass exp_iso
             d_pass=$(openssl rand -hex 4 2>/dev/null || echo "demo$(date +%M%S)")
@@ -133,7 +142,9 @@ crear_usuario() {
             fi
             u_days=$((10#$u_days))
             read -r -p "$(echo -e "${white}Límite de datos en GB [Enter = 0 Ilimitado]: ${plain}")" u_gb
-            u_gb=$(normalize_gb_limit "$u_gb")
+            if ! u_gb=$(normalize_gb_limit "$u_gb"); then
+                echo -e "${red}✖ Límite de datos en GB inválido (usa número >= 0, ej: 0, 10 o 10.5).${plain}"; sleep 1; return
+            fi
             local exp_iso
             exp_iso=$(date -d "+${u_days} days" --iso-8601=seconds)
             summary_exp=$(date -d "+${u_days} days" +"%d/%m/%Y")
@@ -206,7 +217,7 @@ listar_usuarios() {
     ui_subline
 
     local idx=1
-    while IFS=$'\t' read -r uname ualias uexp ulim uactive ugb ustatus uhwid; do
+    while IFS=$'\x1f' read -r uname ualias uexp ulim uactive ugb ustatus uhwid; do
         local label="${ualias:-$uname}"
         [ "${#label}" -gt 14 ] && label="${label:0:13}…"
         local dmy
@@ -224,7 +235,7 @@ listar_usuarios() {
             echo -e "      ${gray}└ HWID: ${uhwid}${plain}"
         fi
         ((idx++))
-    done < <(echo "$API_BODY" | jq -r '.[] | [.username, (.alias // ""), .expiration_date, (.max_connections|tostring), ((.active_connections // 0)|tostring), (.gb_used // "0.00 MB"), .status, (.hwid // "")] | @tsv')
+    done < <(echo "$API_BODY" | jq -r '.[] | [(.username // ""), (.alias // ""), (.expiration_date // ""), ((.max_connections // 0)|tostring), ((.active_connections // 0)|tostring), (.gb_used // "0.00 MB"), (.status // ""), (.hwid // "")] | map(tostring | gsub("[\\r\\n\\u001f]"; " ")) | join("\u001f")')
 
     ui_subline
     echo -e "  ${gray}Total cuentas:${plain} ${green}${count}${plain}"
@@ -250,7 +261,7 @@ seleccionar_usuario_desde_api() {
 
     local idx=1
     local -a usernames=()
-    while IFS=$'\t' read -r uname ualias ustatus uhwid; do
+    while IFS=$'\x1f' read -r uname ualias ustatus uhwid; do
         usernames+=("$uname")
         local tag=""
         [ -n "$uhwid" ] && [ "$uhwid" != "null" ] && tag=" ${cyan}[HWID]${plain}"
@@ -264,7 +275,7 @@ seleccionar_usuario_desde_api() {
         fi
         printf "  ${white}[%2d]${plain} %-18s %b%b\n" "$idx" "${ualias:-$uname}" "$st" "$tag"
         ((idx++))
-    done < <(echo "$API_BODY" | jq -r '.[] | [.username, (.alias // ""), .status, (.hwid // "")] | @tsv')
+    done < <(echo "$API_BODY" | jq -r '.[] | [(.username // ""), (.alias // ""), (.status // ""), (.hwid // "")] | map(tostring | gsub("[\\r\\n\\u001f]"; " ")) | join("\u001f")')
 
     ui_subline
     read -r -p "$(echo -e "${white}Número o nombre de usuario (0 para cancelar): ${plain}")" target
@@ -432,7 +443,7 @@ eliminar_usuario() {
             fi
             local now_sec removed=0
             now_sec=$(date +%s)
-            while IFS=$'\t' read -r uname uexp; do
+            while IFS=$'\x1f' read -r uname uexp; do
                 local exp_sec
                 exp_sec=$(date -d "$uexp" +%s 2>/dev/null || echo 0)
                 if (( exp_sec > 0 && exp_sec <= now_sec )); then
@@ -442,7 +453,7 @@ eliminar_usuario() {
                         ((removed++))
                     fi
                 fi
-            done < <(echo "$API_BODY" | jq -r '.[] | [.username, .expiration_date] | @tsv')
+            done < <(echo "$API_BODY" | jq -r '.[] | [(.username // ""), (.expiration_date // "")] | map(tostring | gsub("[\\r\\n\\u001f]"; " ")) | join("\u001f")')
             echo -e "\n  ${green}✔ Limpieza completada (${removed} cuentas vencidas eliminadas).${plain}"
             pause
             ;;
@@ -478,14 +489,14 @@ monitor_conectados() {
     ui_subline
 
     local total_online=0
-    while IFS=$'\t' read -r uname ualias uactive ulim utime ugb; do
+    while IFS=$'\x1f' read -r uname ualias uactive ulim utime ugb; do
         local label="${ualias:-$uname}"
         [ "${#label}" -gt 17 ] && label="${label:0:16}…"
         local c_col="$green"
-        (( uactive > ulim )) && c_col="$red"
+        [[ "$uactive" =~ ^[0-9]+$ && "$ulim" =~ ^[0-9]+$ ]] && (( 10#$uactive > 10#$ulim )) && c_col="$red"
         printf "  ${white}%-18s${plain} ${c_col}%-10s${plain} %-11s %s\n" "$label" "${uactive}/${ulim}" "$utime" "$ugb"
         ((total_online++))
-    done < <(echo "$API_BODY" | jq -r '.[] | select((.active_connections // 0) > 0) | [.username, (.alias // ""), ((.active_connections // 0)|tostring), (.max_connections|tostring), (.time_online // "00:00:00"), (.gb_used // "0.00 MB")] | @tsv')
+    done < <(echo "$API_BODY" | jq -r '.[] | select((.active_connections // 0) > 0) | [(.username // ""), (.alias // ""), ((.active_connections // 0)|tostring), ((.max_connections // 0)|tostring), (.time_online // "00:00:00"), (.gb_used // "0.00 MB")] | map(tostring | gsub("[\\r\\n\\u001f]"; " ")) | join("\u001f")')
 
     if [ "$total_online" -eq 0 ]; then
         echo -e "  ${gray}No hay clientes conectados en este instante.${plain}"
@@ -737,43 +748,48 @@ purgar_demos_vencidas() {
     pause
 }
 
-# Bucle principal del Módulo de Usuarios
-while true; do
-    draw_header
-    local_port=$(get_api_port)
-    cu_badge="${red}[OFF]${plain}"
-    systemctl is-active --quiet joif 2>/dev/null && cu_badge="${green}[ON:${local_port}]${plain}"
-    ml_badge="${red}[OFF]${plain}"
-    systemctl is-active --quiet joif-limitador 2>/dev/null && ml_badge="${green}[ON]${plain}"
+menu_usuarios() {
+    while true; do
+        draw_header
+        local_port=$(get_api_port)
+        cu_badge="${red}[OFF]${plain}"
+        systemctl is-active --quiet joif 2>/dev/null && cu_badge="${green}[ON:${local_port}]${plain}"
+        ml_badge="${red}[OFF]${plain}"
+        systemctl is-active --quiet joif-limitador 2>/dev/null && ml_badge="${green}[ON]${plain}"
 
-    echo -e "  ${yellow}GESTIÓN DE USUARIOS (SSH / HWID / CHECKUSER)${plain}"
-    ui_subline
-    echo -e "  ${green}[1]${plain}  Crear usuario (SSH / Demo / HWID / Token)"
-    echo -e "  ${green}[2]${plain}  Listar usuarios registrados (con tráfico MB/GB)"
-    echo -e "  ${green}[3]${plain}  Editar / Renovar / Cambiar clave o HWID"
-    echo -e "  ${green}[4]${plain}  Bloquear / Desbloquear usuario"
-    echo -e "  ${green}[5]${plain}  Eliminar usuario(s)"
-    echo -e "  ${green}[6]${plain}  Monitor de usuarios conectados en vivo"
-    echo -e "  ${green}[7]${plain}  Banner SSH estático (/etc/issue.net)"
-    echo -e "  ${green}[8]${plain}  Control Multilogin Inteligente     ${ml_badge}"
-    echo -e "  ${green}[9]${plain}  API CheckUser y Seguridad Web      ${cu_badge}"
-    echo -e "  ${green}[10]${plain} Purgar cuentas Demo vencidas ahora"
-    echo -e "  ${red}[0]${plain}  Volver al menú principal"
-    ui_line
-    read -r -p "$(echo -e "${white}Selecciona una opción: ${plain}")" opt_u
+        echo -e "  ${yellow}GESTIÓN DE USUARIOS (SSH / HWID / CHECKUSER)${plain}"
+        ui_subline
+        echo -e "  ${green}[1]${plain}  Crear usuario (SSH / Demo / HWID / Token)"
+        echo -e "  ${green}[2]${plain}  Listar usuarios registrados (con tráfico MB/GB)"
+        echo -e "  ${green}[3]${plain}  Editar / Renovar / Cambiar clave o HWID"
+        echo -e "  ${green}[4]${plain}  Bloquear / Desbloquear usuario"
+        echo -e "  ${green}[5]${plain}  Eliminar usuario(s)"
+        echo -e "  ${green}[6]${plain}  Monitor de usuarios conectados en vivo"
+        echo -e "  ${green}[7]${plain}  Banner SSH estático (/etc/issue.net)"
+        echo -e "  ${green}[8]${plain}  Control Multilogin Inteligente     ${ml_badge}"
+        echo -e "  ${green}[9]${plain}  API CheckUser y Seguridad Web      ${cu_badge}"
+        echo -e "  ${green}[10]${plain} Purgar cuentas Demo vencidas ahora"
+        echo -e "  ${red}[0]${plain}  Volver al menú principal"
+        ui_line
+        read -r -p "$(echo -e "${white}Selecciona una opción: ${plain}")" opt_u
 
-    case "$opt_u" in
-        1) crear_usuario ;;
-        2) listar_usuarios ;;
-        3) editar_renovar_usuario ;;
-        4) bloquear_desbloquear_usuario ;;
-        5) eliminar_usuario ;;
-        6) monitor_conectados ;;
-        7) gestionar_banner_estatico ;;
-        8) gestionar_multilogin ;;
-        9) gestionar_checkuser_y_seguridad ;;
-        10) purgar_demos_vencidas ;;
-        0|00) break ;;
-        *) echo -e "  ${red}Opción inválida.${plain}"; sleep 1 ;;
-    esac
-done
+        case "$opt_u" in
+            1) crear_usuario ;;
+            2) listar_usuarios ;;
+            3) editar_renovar_usuario ;;
+            4) bloquear_desbloquear_usuario ;;
+            5) eliminar_usuario ;;
+            6) monitor_conectados ;;
+            7) gestionar_banner_estatico ;;
+            8) gestionar_multilogin ;;
+            9) gestionar_checkuser_y_seguridad ;;
+            10) purgar_demos_vencidas ;;
+            0|00) break ;;
+            *) echo -e "  ${red}Opción inválida.${plain}"; sleep 1 ;;
+        esac
+    done
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    menu_usuarios "$@"
+fi

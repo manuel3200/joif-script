@@ -42,6 +42,7 @@
       </header>
 
       <main class="content">
+        <div id="panelErrorBanner" class="alert alert-error" role="alert"></div>
         <!-- VISTA 1: USUARIOS -->
         <section id="view-dashboard" class="view active">
           <div class="kpi-grid">
@@ -253,6 +254,20 @@
     let globalUsers = [];
     let currentFilter = 'all';
     let currentAccountType = 'ssh';
+    const panelErrors = { status: '', users: '' };
+
+    function renderPanelErrorBanner() {
+      const el = document.getElementById('panelErrorBanner');
+      if (!el) return;
+      const msgs = [panelErrors.status, panelErrors.users].filter(Boolean);
+      if (msgs.length === 0) {
+        el.style.display = 'none';
+        el.textContent = '';
+      } else {
+        el.textContent = msgs.join(' • ');
+        el.style.display = 'block';
+      }
+    }
 
     function logout() {
       localStorage.removeItem('mivpn_token');
@@ -309,6 +324,8 @@
     async function loadSystemStatus() {
       try {
         const s = await apiFetch('/api/system/status');
+        panelErrors.status = '';
+        renderPanelErrorBanner();
         document.getElementById('topbarHost').textContent = `${s.hostname || location.hostname} • Puerto ${s.port || 3000}`;
         document.getElementById('kpiActive').textContent = s.active_users ?? 0;
         document.getElementById('kpiTotal').textContent = `Total: ${s.total_users ?? 0} (${s.expired_users ?? 0} venc. / ${s.revoked_users ?? 0} bloq.${s.quota_exhausted_users ? ` / ${s.quota_exhausted_users} cuota` : ''})`;
@@ -345,15 +362,37 @@
         `).join('');
       } catch (e) {
         console.error(e);
+        const msg = e && e.message ? e.message : 'No se pudo cargar el estado del nodo.';
+        panelErrors.status = msg;
+        renderPanelErrorBanner();
+        document.getElementById('topbarHost').textContent = 'Error de conexión';
+        document.getElementById('kpiNodeBadges').textContent = 'Sin telemetría';
+        document.getElementById('servicesGrid').innerHTML = `
+          <div class="service-card">
+            <div>
+              <div class="service-name">Estado no disponible</div>
+              <div class="service-desc">${escHtml(msg)}</div>
+            </div>
+            <span class="badge badge-red"><span class="dot"></span>ERROR</span>
+          </div>
+        `;
+        showToast(msg);
       }
     }
 
     async function loadUsers() {
       try {
         globalUsers = await apiFetch('/api/users');
+        panelErrors.users = '';
+        renderPanelErrorBanner();
         renderUsers();
       } catch (e) {
         console.error(e);
+        const msg = e && e.message ? e.message : 'No se pudieron cargar las cuentas.';
+        panelErrors.users = msg;
+        renderPanelErrorBanner();
+        document.getElementById('userTableBody').innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--red);padding:28px;">Error cargando cuentas: ${escHtml(msg)}</td></tr>`;
+        showToast(msg);
       }
     }
 
@@ -400,6 +439,10 @@
         const enc = encodeURIComponent(u.username).replaceAll("'", '%27');
         const online = u.active_connections || 0;
         const checkUrl = `${location.origin}/api/check/${encodeURIComponent(u.username)}`;
+        const hasLimit = Number(u.data_limit_bytes) > 0 || (u.limit_data && u.limit_data !== 'Ilimitado');
+        const trafficText = hasLimit
+          ? `${escHtml(u.gb_used || '0.00 MB')} / ${escHtml(u.limit_data)}`
+          : escHtml(u.gb_used || '0.00 MB');
 
         return `
           <tr>
@@ -413,7 +456,7 @@
               </div>
             </td>
             <td><span class="mono" style="color:${online > 0 ? 'var(--green)' : 'var(--muted)'};font-weight:600">${online} / ${u.max_connections}</span></td>
-            <td><span class="mono">${escHtml(u.gb_used || '0.00 MB')}</span></td>
+            <td><span class="mono">${trafficText}</span></td>
             <td><div>${escHtml(dStr)}</div><div class="user-sub">${daysLeft > 0 ? daysLeft + ' días' : 'Expirada'}</div></td>
             <td>${badge}</td>
             <td>
@@ -475,7 +518,7 @@
       if (currentAccountType === 'hwid') {
         if (!user || !hwid) return showToast('Completa alias y HWID.');
         exp.setDate(exp.getDate() + days);
-        Object.assign(payload, { username: hwid, password: hwid, hwid, alias: user, max_connections: 1, expiration_date: exp.toISOString() });
+        Object.assign(payload, { username: hwid, password: hwid, hwid, alias: user, max_connections: limit, expiration_date: exp.toISOString() });
       } else if (currentAccountType === 'demo') {
         if (!user) return showToast('Indica un sufijo para la cuenta demo.');
         user = user.startsWith('demo-') ? user : 'demo-' + user;
@@ -568,8 +611,15 @@
       const sel = document.getElementById('configUserSelect');
       const hostInput = document.getElementById('configServerIp');
       if (!hostInput.value) hostInput.value = location.hostname;
-      sel.innerHTML = '<option value="">Selecciona un usuario...</option>' + globalUsers
-        .map(u => `<option value="${escHtml(u.username)}">${escHtml(u.alias || u.username)} [${escHtml(u.status.toUpperCase())}]</option>`).join('');
+      const now = Date.now();
+      const activeUsers = globalUsers.filter(u => {
+        const expMs = Number(u.expires_at_ms) > 0 ? Number(u.expires_at_ms) : Date.parse(u.expiration_date);
+        return u.status === 'active' && Number.isFinite(expMs) && expMs > now;
+      });
+      sel.innerHTML = (activeUsers.length
+        ? '<option value="">Selecciona un usuario...</option>'
+        : '<option value="">No hay usuarios activos disponibles</option>') + activeUsers
+        .map(u => `<option value="${escHtml(u.username)}">${escHtml(u.alias || u.username)} [ACTIVO]</option>`).join('');
     }
 
     async function generateConfig() {

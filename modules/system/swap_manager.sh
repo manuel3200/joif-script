@@ -7,7 +7,12 @@ SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURC
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 source "${SCRIPT_DIR}/../../core/utils.sh" 2>/dev/null || source /root/joif-core/core/utils.sh 2>/dev/null
 
-SWAP_FILE="/swapfile"
+SWAP_FILE="${JOIF_SWAP_FILE:-/swapfile}"
+
+is_swapfile_active() {
+    swapon --show=NAME --noheadings 2>/dev/null | grep -qxF "$SWAP_FILE" \
+        || grep -qE "^${SWAP_FILE}[[:space:]]" /proc/swaps 2>/dev/null
+}
 
 crear_y_activar_swap() {
     local size_gb="$1"
@@ -15,13 +20,19 @@ crear_y_activar_swap() {
     echo -e "\n${yellow}[*] Configurando SWAP de ${size_gb}GB en ${SWAP_FILE}...${plain}"
 
     if [ -f "$SWAP_FILE" ]; then
-        swapoff "$SWAP_FILE" 2>/dev/null || true
+        if is_swapfile_active && ! swapoff "$SWAP_FILE" 2>/dev/null; then
+            echo -e "  ${red}✖ No se pudo desactivar ${SWAP_FILE} (RAM insuficiente). Operación abortada.${plain}"
+            [ "$quiet" -eq 0 ] && pause
+            return 1
+        fi
         sed -i "\|^${SWAP_FILE}[[:space:]]|d" /etc/fstab
         rm -f "$SWAP_FILE"
     fi
 
     cleanup_swap_fail() {
-        swapoff "$SWAP_FILE" 2>/dev/null || true
+        if is_swapfile_active; then
+            swapoff "$SWAP_FILE" 2>/dev/null || return 1
+        fi
         rm -f "$SWAP_FILE"
     }
 
@@ -66,52 +77,62 @@ asegurar_swap_auto() {
 
 eliminar_swap() {
     echo -e "\n${yellow}[*] Desactivando y eliminando ${SWAP_FILE}...${plain}"
-    swapoff "$SWAP_FILE" 2>/dev/null || true
+    if is_swapfile_active && ! swapoff "$SWAP_FILE" 2>/dev/null; then
+        echo -e "  ${red}✖ Error: swapoff falló sobre ${SWAP_FILE} (memoria ocupada); no se eliminó el archivo.${plain}"
+        pause
+        return 1
+    fi
     sed -i "\|^${SWAP_FILE}[[:space:]]|d" /etc/fstab 2>/dev/null || true
     rm -f "$SWAP_FILE" /etc/sysctl.d/98-joif-swap.conf
     echo -e "  ${green}✔ Memoria SWAP eliminada correctamente.${plain}"
     pause
 }
 
-if [[ "${BASH_SOURCE[0]}" == "${0}" && "${1:-}" == "--auto" ]]; then
-    asegurar_swap_auto
-    exit $?
+menu_swap() {
+    while true; do
+        ui_title "GESTOR DE MEMORIA VIRTUAL SWAP"
+        local_swap=$(free -h 2>/dev/null | awk '/^Swap:/ {print $3 " / " $2}')
+        cur_swappiness=$(cat /proc/sys/vm/swappiness 2>/dev/null || echo "60")
+        echo -e "  ${gray}SWAP actual:${plain} ${white}${local_swap:-N/A}${plain}   ${gray}│   Swappiness:${plain} ${cyan}${cur_swappiness}${plain}"
+        ui_subline
+        echo -e "  ${green}[1]${plain} Crear y activar SWAP de 1 GB (recomendado para VPS <= 1 GB RAM)"
+        echo -e "  ${green}[2]${plain} Crear y activar SWAP de 2 GB (recomendado para VPS 1.5–2 GB RAM)"
+        echo -e "  ${green}[3]${plain} Crear y activar SWAP de 4 GB"
+        echo -e "  ${green}[4]${plain} Crear y activar SWAP de 8 GB"
+        echo -e "  ${yellow}[5]${plain} Cambiar prioridad swappiness (actual: ${cur_swappiness}, recomendado: 10)"
+        echo -e "  ${red}[6]${plain} Desactivar y eliminar archivo SWAP"
+        echo -e "  ${white}[0]${plain} Volver"
+        ui_line
+        read -r -p "$(echo -e "${white}Selecciona una opción: ${plain}")" opt_sw
+
+        case "$opt_sw" in
+            1) crear_y_activar_swap 1 ;;
+            2) crear_y_activar_swap 2 ;;
+            3) crear_y_activar_swap 4 ;;
+            4) crear_y_activar_swap 8 ;;
+            5)
+                read -r -p "$(echo -e "${white}Nuevo valor de swappiness [1-100] (recomendado 10): ${plain}")" sw_val
+                if [[ "$sw_val" =~ ^[0-9]+$ ]] && (( 10#$sw_val >= 1 && 10#$sw_val <= 100 )); then
+                    sw_val=$((10#$sw_val))
+                    sysctl -w "vm.swappiness=${sw_val}" >/dev/null 2>&1 || true
+                    echo "vm.swappiness=${sw_val}" > /etc/sysctl.d/98-joif-swap.conf
+                    echo -e "  ${green}✔ Swappiness configurado en ${sw_val}.${plain}"
+                else
+                    echo -e "  ${red}✖ Valor inválido.${plain}"
+                fi
+                pause
+                ;;
+            6) eliminar_swap ;;
+            0|00) break ;;
+            *) echo -e "  ${red}Opción inválida.${plain}"; sleep 1 ;;
+        esac
+    done
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    if [[ "${1:-}" == "--auto" ]]; then
+        asegurar_swap_auto
+        exit $?
+    fi
+    menu_swap "$@"
 fi
-
-while true; do
-    ui_title "GESTOR DE MEMORIA VIRTUAL SWAP"
-    local_swap=$(free -h 2>/dev/null | awk '/^Swap:/ {print $3 " / " $2}')
-    cur_swappiness=$(cat /proc/sys/vm/swappiness 2>/dev/null || echo "60")
-    echo -e "  ${gray}SWAP actual:${plain} ${white}${local_swap:-N/A}${plain}   ${gray}│   Swappiness:${plain} ${cyan}${cur_swappiness}${plain}"
-    ui_subline
-    echo -e "  ${green}[1]${plain} Crear y activar SWAP de 1 GB (recomendado para VPS <= 1 GB RAM)"
-    echo -e "  ${green}[2]${plain} Crear y activar SWAP de 2 GB (recomendado para VPS 1.5–2 GB RAM)"
-    echo -e "  ${green}[3]${plain} Crear y activar SWAP de 4 GB"
-    echo -e "  ${green}[4]${plain} Crear y activar SWAP de 8 GB"
-    echo -e "  ${yellow}[5]${plain} Cambiar prioridad swappiness (actual: ${cur_swappiness}, recomendado: 10)"
-    echo -e "  ${red}[6]${plain} Desactivar y eliminar archivo SWAP"
-    echo -e "  ${white}[0]${plain} Volver"
-    ui_line
-    read -r -p "$(echo -e "${white}Selecciona una opción: ${plain}")" opt_sw
-
-    case "$opt_sw" in
-        1) crear_y_activar_swap 1 ;;
-        2) crear_y_activar_swap 2 ;;
-        3) crear_y_activar_swap 4 ;;
-        4) crear_y_activar_swap 8 ;;
-        5)
-            read -r -p "$(echo -e "${white}Nuevo valor de swappiness [1-100] (recomendado 10): ${plain}")" sw_val
-            if [[ "$sw_val" =~ ^[0-9]+$ ]] && (( sw_val >= 1 && sw_val <= 100 )); then
-                sysctl -w "vm.swappiness=${sw_val}" >/dev/null 2>&1 || true
-                echo "vm.swappiness=${sw_val}" > /etc/sysctl.d/98-joif-swap.conf
-                echo -e "  ${green}✔ Swappiness configurado en ${sw_val}.${plain}"
-            else
-                echo -e "  ${red}✖ Valor inválido.${plain}"
-            fi
-            pause
-            ;;
-        6) eliminar_swap ;;
-        0|00) break ;;
-        *) echo -e "  ${red}Opción inválida.${plain}"; sleep 1 ;;
-    esac
-done

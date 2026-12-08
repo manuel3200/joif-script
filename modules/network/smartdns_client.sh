@@ -52,8 +52,10 @@ is_valid_ipv4() {
     [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
     local IFS='.'
     read -ra octets <<< "$ip"
+    [ "${#octets[@]}" -eq 4 ] || return 1
     for o in "${octets[@]}"; do
-        (( o >= 0 && o <= 255 )) || return 1
+        (( 10#$o >= 0 && 10#$o <= 255 )) || return 1
+        [[ "$o" =~ ^0[0-9]+$ ]] && return 1
     done
     return 0
 }
@@ -492,50 +494,52 @@ show_menu() {
 # ==============================================================================
 # Punto de entrada CLI / Systemd / Menú Interactivo
 # ==============================================================================
-require_root
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    require_root
 
-case "${1:-}" in
-    --apply)
-        load_config
-        if [ "${ENABLED:-0}" = "1" ] && is_valid_ipv4 "${SMARTDNS_IP:-}"; then
-            if test_smartdns_full_health "$SMARTDNS_IP"; then
-                apply_dnat_rules "$SMARTDNS_IP"
-                set_runtime_state "ACTIVE"
-            else
-                remove_dnat_rules >/dev/null 2>&1 || true
-                set_runtime_state "FAILOVER"
-                log_failover_event "[BOOT-FAILOVER] Al iniciar, ${SMARTDNS_IP} no respondió — arrancando en DNS local."
-            fi
-        fi
-        ;;
-    --watchdog)
-        watchdog_loop
-        ;;
-    --disable|--disable-runtime)
-        remove_dnat_rules
-        if [ "${1:-}" = "--disable" ]; then
-            stop_watchdog_service
+    case "${1:-}" in
+        --apply)
             load_config
-            save_config "${SMARTDNS_IP:-$DEFAULT_SMARTDNS_IP}" "0"
-            set_runtime_state "OFF"
-            systemctl disable joif-smartdns-client.service >/dev/null 2>&1 || true
-        fi
-        ;;
-    --status)
-        load_config
-        st=$(get_runtime_state)
-        if [ "$st" = "ACTIVE" ]; then
-            echo "ON:${SMARTDNS_IP:-active}"
-            exit 0
-        elif [ "$st" = "FAILOVER" ]; then
-            echo "FAILOVER:${SMARTDNS_IP:-down}"
-            exit 2
-        else
-            echo "OFF"
-            exit 1
-        fi
-        ;;
-    *)
-        show_menu
-        ;;
-esac
+            if [ "${ENABLED:-0}" = "1" ] && is_valid_ipv4 "${SMARTDNS_IP:-}"; then
+                if test_smartdns_full_health "$SMARTDNS_IP"; then
+                    apply_dnat_rules "$SMARTDNS_IP"
+                    set_runtime_state "ACTIVE"
+                else
+                    remove_dnat_rules >/dev/null 2>&1 || true
+                    set_runtime_state "FAILOVER"
+                    log_failover_event "[BOOT-FAILOVER] Al iniciar, ${SMARTDNS_IP} no respondió — arrancando en DNS local."
+                fi
+            fi
+            ;;
+        --watchdog)
+            watchdog_loop
+            ;;
+        --disable|--disable-runtime)
+            remove_dnat_rules
+            if [ "${1:-}" = "--disable" ]; then
+                stop_watchdog_service
+                load_config
+                save_config "${SMARTDNS_IP:-$DEFAULT_SMARTDNS_IP}" "0"
+                set_runtime_state "OFF"
+                systemctl disable joif-smartdns-client.service >/dev/null 2>&1 || true
+            fi
+            ;;
+        --status)
+            load_config
+            st=$(get_runtime_state)
+            if [ "$st" = "ACTIVE" ]; then
+                echo "ON:${SMARTDNS_IP:-active}"
+                exit 0
+            elif [ "$st" = "FAILOVER" ]; then
+                echo "FAILOVER:${SMARTDNS_IP:-down}"
+                exit 2
+            else
+                echo "OFF"
+                exit 1
+            fi
+            ;;
+        *)
+            show_menu
+            ;;
+    esac
+fi

@@ -191,12 +191,14 @@ function createProxyServer(options = {}) {
   }
 
   const SOCKET_HIGH_WATER_MARK = resolveHighWaterMark(options.highWaterMark ?? process.env.PROXY_HIGH_WATER_MARK, 32768);
+  const activeSockets = new Set();
 
   const server = net.createServer({ allowHalfOpen: true, highWaterMark: SOCKET_HIGH_WATER_MARK }, (clientSocket) => {
     if (pendingHandshakes >= maxPendingHandshakes) {
       clientSocket.destroy();
       return;
     }
+    activeSockets.add(clientSocket);
     pendingHandshakes++;
     let handshakeCounted = true;
     const releaseHandshakeSlot = () => {
@@ -216,6 +218,7 @@ function createProxyServer(options = {}) {
     }, 10000);
     const clearHandshakeTimer = () => clearTimeout(handshakeTimeout);
     clientSocket.on('close', () => {
+      activeSockets.delete(clientSocket);
       clearHandshakeTimer();
       releaseHandshakeSlot();
     });
@@ -503,7 +506,53 @@ function createProxyServer(options = {}) {
     clientSocket.on('error', () => clientSocket.destroy());
   });
 
+  server.activeSockets = activeSockets;
   return server;
+}
+
+function createShutdown(servers, { exit = (code) => process.exit(code), forceTimeoutMs = 2000 } = {}) {
+  let shuttingDown = false;
+  return function shutdown() {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const timeoutMs = resolvePositiveInt(forceTimeoutMs, 2000, 1, 2000);
+    const forceTimer = setTimeout(() => exit(0), timeoutMs);
+    if (typeof forceTimer.unref === 'function') forceTimer.unref();
+
+    const list = Array.isArray(servers) ? servers : [];
+    let remaining = list.length;
+    if (remaining === 0) {
+      clearTimeout(forceTimer);
+      exit(0);
+      return;
+    }
+
+    for (const s of list) {
+      try {
+        s.close(() => {
+          remaining--;
+          if (remaining <= 0) {
+            clearTimeout(forceTimer);
+            exit(0);
+          }
+        });
+      } catch (_) {
+        remaining--;
+        if (remaining <= 0) {
+          clearTimeout(forceTimer);
+          exit(0);
+        }
+      }
+      if (s.activeSockets && typeof s.activeSockets[Symbol.iterator] === 'function') {
+        for (const sock of [...s.activeSockets]) {
+          try { sock.destroy(); } catch (_) {}
+          if (typeof s.activeSockets.delete === 'function') {
+            s.activeSockets.delete(sock);
+          }
+        }
+      }
+    }
+  };
 }
 
 function parseCliArgs() {
@@ -544,18 +593,9 @@ if (require.main === module) {
 
   console.log(`➡️ [PROXY-NODE] SSH -> 127.0.0.1:${sshPort} | Puertos: ${proxyPorts.join(', ')} | Rutas admin puerto 80: ${mode === 'MANAGED' ? 'BLOQUEADAS' : '/panel habilitado'}`);
 
-  const shutdown = () => {
-    let remaining = servers.length;
-    if (remaining === 0) return process.exit(0);
-    for (const s of servers) {
-      s.close(() => {
-        remaining--;
-        if (remaining <= 0) process.exit(0);
-      });
-    }
-  };
+  const shutdown = createShutdown(servers);
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 }
 
-module.exports = { createProxyServer, parseTarget, parsePorts, parseAndValidateRequestLine, rewriteBufferWithSignedClientIp, resolveHighWaterMark, RESPONSE_101 };
+module.exports = { createProxyServer, createShutdown, parseTarget, parsePorts, parseAndValidateRequestLine, rewriteBufferWithSignedClientIp, resolveHighWaterMark, RESPONSE_101 };

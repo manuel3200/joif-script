@@ -56,6 +56,18 @@ is_valid_port_spec() {
     return 0
 }
 
+normalize_port_spec() {
+    local spec="$1"
+    is_valid_port_spec "$spec" || return $?
+    local p1="${spec%%:*}" p2="${spec##*:}"
+    local n1=$((10#$p1)) n2=$((10#$p2))
+    if [[ "$spec" == *:* ]]; then
+        echo "${n1}:${n2}"
+    else
+        echo "${n1}"
+    fi
+}
+
 is_valid_keyword() {
     local kw="$1"
     local kw_re='^[A-Za-z0-9._:-]{1,64}$'
@@ -109,13 +121,16 @@ load_fw_conf() {
                 ;;
             CUSTOM_PORTS)
                 local -a _raw_ports=()
-                local _clean_ports="" _p
+                local _clean_ports="" _p _norm_p
                 if [ -n "$v" ]; then
                     IFS=',' read -ra _raw_ports <<< "$v"
                     for _p in "${_raw_ports[@]}"; do
                         [ -z "$_p" ] && continue
-                        if is_valid_port_spec "$_p"; then
-                            _clean_ports="${_clean_ports:+${_clean_ports},}${_p}"
+                        if _norm_p=$(normalize_port_spec "$_p"); then
+                            case ",${_clean_ports}," in
+                                *",${_norm_p},"*) ;;
+                                *) _clean_ports="${_clean_ports:+${_clean_ports},}${_norm_p}" ;;
+                            esac
                         fi
                     done
                 fi
@@ -303,7 +318,7 @@ apply_fw_rules() {
                 local p
                 for p in "${ports_arr[@]}"; do
                     [ -z "$p" ] && continue
-                    is_valid_port_spec "$p" || continue
+                    p=$(normalize_port_spec "$p") || continue
                     "$bin" -A "$CHAIN_CUSTOM" -p tcp --dport "$p" -j DROP 2>/dev/null || true
                     "$bin" -A "$CHAIN_CUSTOM" -p udp --dport "$p" -j DROP 2>/dev/null || true
                 done
@@ -430,15 +445,16 @@ add_custom_port() {
     port_in=$(echo "$port_in" | tr -d '[:space:]')
     [ -z "$port_in" ] && return
 
-    local rc=0
-    is_valid_port_spec "$port_in" || rc=$?
+    local rc=0 norm_port=""
+    norm_port=$(normalize_port_spec "$port_in") || rc=$?
     if [ "$rc" -eq 2 ]; then
         echo -e "  ${red}✖ Protección activa: no se permite bloquear el puerto SSH 22.${plain}"
         pause; return
-    elif [ "$rc" -ne 0 ]; then
+    elif [ "$rc" -ne 0 ] || [ -z "$norm_port" ]; then
         echo -e "  ${red}✖ Formato inválido. Usa un puerto (1-65535) o rango inicio:fin.${plain}"
         pause; return
     fi
+    port_in="$norm_port"
 
     if [[ ",${CUSTOM_PORTS}," == *",${port_in},"* ]]; then
         echo -e "  ${yellow}⚠ El puerto ${port_in} ya está en la lista.${plain}"
@@ -471,9 +487,9 @@ remove_custom_port() {
     done
     ui_subline
     read -r -p "$(echo -e "  ${white}Número a desbloquear (0 cancelar): ${plain}")" idx
-    [[ ! "$idx" =~ ^[0-9]+$ ]] || [ "$idx" -lt 1 ] || [ "$idx" -gt "${#arr[@]}" ] && return
+    [[ ! "$idx" =~ ^[0-9]+$ ]] || (( 10#$idx < 1 || 10#$idx > ${#arr[@]} )) && return
 
-    local target="${arr[$((idx - 1))]}"
+    local target="${arr[$((10#$idx - 1))]}"
     local new_list=""
     for p in "${arr[@]}"; do
         [ "$p" = "$target" ] && continue
@@ -536,9 +552,9 @@ remove_custom_keyword() {
     done
     ui_subline
     read -r -p "$(echo -e "  ${white}Número a desbloquear (0 cancelar): ${plain}")" idx
-    [[ ! "$idx" =~ ^[0-9]+$ ]] || [ "$idx" -lt 1 ] || [ "$idx" -gt "${#arr[@]}" ] && return
+    [[ ! "$idx" =~ ^[0-9]+$ ]] || (( 10#$idx < 1 || 10#$idx > ${#arr[@]} )) && return
 
-    local target="${arr[$((idx - 1))]}"
+    local target="${arr[$((10#$idx - 1))]}"
     local new_list=""
     for kw in "${arr[@]}"; do
         [ "$kw" = "$target" ] && continue

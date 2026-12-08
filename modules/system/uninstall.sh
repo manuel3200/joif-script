@@ -19,6 +19,20 @@ read -r -p "$(echo -e "${yellow}¿Seguro que deseas desinstalar JOIF Cloud? [s/N
 [[ ! "$confirm_un" =~ ^[SsYy]$ ]] && { echo -e "\n  ${green}Cancelado.${plain}"; sleep 1; exit 0; }
 
 read -r -p "$(echo -e "${yellow}¿Respaldar la base de datos antes de borrar? [S/n]: ${plain}")" backup_db
+read -r -p "$(echo -e "${yellow}¿Eliminar también las cuentas VPN de Linux? [s/N]: ${plain}")" purge_users
+
+echo -e "\n${blue}[1/4] Deteniendo servicios activos antes de respaldar/purgar...${plain}"
+for svc in joif joif-proxy joif-limitador joif-api joif-smartdns-client joif-smartdns-watchdog joif-firewall joif-telegram badvpn-dual badvpn badvpn-7300 badvpn-7200; do
+    systemctl stop "$svc" 2>/dev/null || true
+    systemctl disable "$svc" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${svc}.service"
+done
+if [ -f /etc/stunnel/stunnel.conf ] && grep -qE '^\[ssl-proxy\]' /etc/stunnel/stunnel.conf 2>/dev/null; then
+    systemctl stop stunnel4 2>/dev/null || true
+    systemctl disable stunnel4 2>/dev/null || true
+fi
+systemctl daemon-reload
+
 if [[ ! "$backup_db" =~ ^[Nn]$ ]] && [ -f /root/joif-core/database.sqlite ]; then
     BACKUP_DEST="/root/joif-users-backup-$(date +%Y%m%d-%H%M).sqlite"
     sqlite3 /root/joif-core/database.sqlite ".backup '${BACKUP_DEST}'" 2>/dev/null || cp -f /root/joif-core/database.sqlite "$BACKUP_DEST"
@@ -26,11 +40,15 @@ if [[ ! "$backup_db" =~ ^[Nn]$ ]] && [ -f /root/joif-core/database.sqlite ]; the
     echo -e "  ${green}✔ Respaldo guardado en: ${BACKUP_DEST}${plain}"
 fi
 
-read -r -p "$(echo -e "${yellow}¿Eliminar también las cuentas VPN de Linux? [s/N]: ${plain}")" purge_users
 if [[ "$purge_users" =~ ^[SsYy]$ ]] && [ -f /root/joif-core/database.sqlite ]; then
     while IFS='|' read -r uname _uhwid; do
-        target="$uname"
+        target="${uname%$'\r'}"
         [ -z "$target" ] && continue
+        case "${target,,}" in
+            root|ubuntu|opc|debian|admin|nobody|sshd|systemd-network|www-data|postgres|mysql|daemon|bin|sys)
+                continue
+                ;;
+        esac
         target_uid=$(getent passwd "$target" 2>/dev/null | cut -d: -f3)
         if [[ "$target_uid" =~ ^[0-9]+$ ]] && (( 10#$target_uid >= 1000 && 10#$target_uid < 65534 )); then
             pkill -KILL -u "$target" 2>/dev/null || true
@@ -39,14 +57,6 @@ if [[ "$purge_users" =~ ^[SsYy]$ ]] && [ -f /root/joif-core/database.sqlite ]; t
     done < <(sqlite3 -separator '|' /root/joif-core/database.sqlite "SELECT username, hwid FROM users;" 2>/dev/null)
     echo -e "  ${green}✔ Cuentas VPN de Linux eliminadas.${plain}"
 fi
-
-echo -e "\n${blue}[1/4] Deteniendo y eliminando servicios systemd...${plain}"
-for svc in joif joif-proxy joif-limitador joif-api joif-smartdns-client joif-smartdns-watchdog joif-firewall joif-telegram badvpn-dual badvpn badvpn-7300 badvpn-7200; do
-    systemctl stop "$svc" 2>/dev/null || true
-    systemctl disable "$svc" 2>/dev/null || true
-    rm -f "/etc/systemd/system/${svc}.service"
-done
-systemctl daemon-reload
 
 echo -e "${blue}[2/4] Limpiando reglas SmartDNS, Firewall, sysctl y configs drop-in SSH...${plain}"
 bash /root/joif-core/modules/network/firewall_manager.sh --disable-all >/dev/null 2>&1 || true

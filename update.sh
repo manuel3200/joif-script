@@ -3,35 +3,36 @@
 # JOIF Cloud v2.0 — Actualizador Rápido (Git Pull Oficial)
 # =========================================================================
 
-clear
-echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
-echo -e "  \033[1;32mJOIF CLOUD v2.0\033[0m \033[0;90m│\033[0m \033[1;33mActualizando desde GitHub...\033[0m"
-echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
+main() {
+    clear
+    echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
+    echo -e "  \033[1;32mJOIF CLOUD v2.0\033[0m \033[0;90m│\033[0m \033[1;33mActualizando desde GitHub...\033[0m"
+    echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
 
-SUCCESS=0
-if [ -d "/root/joif-core/.git" ]; then
-    cd /root/joif-core || exit 1
-    for attempt in 1 2 3; do
-        if git fetch origin main >/dev/null 2>&1 && git reset --hard origin/main >/dev/null 2>&1; then
-            SUCCESS=1
-            break
-        fi
-        if [ "$attempt" -lt 3 ]; then
-            echo -e " \033[1;33m[*] Reintentando actualización Git (${attempt}/3)...\033[0m"
-            sleep 2
-        fi
-    done
-else
-    echo -e " \033[1;31m✖ No se encontró un repositorio Git válido en /root/joif-core.\033[0m"
-    exit 1
-fi
+    local SUCCESS=0
+    if [ -d "/root/joif-core/.git" ]; then
+        cd /root/joif-core || exit 1
+        local attempt
+        for attempt in 1 2 3; do
+            if git fetch origin main >/dev/null 2>&1 && git reset --hard origin/main >/dev/null 2>&1; then
+                SUCCESS=1
+                break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+                echo -e " \033[1;33m[*] Reintentando actualización Git (${attempt}/3)...\033[0m"
+                sleep 2
+            fi
+        done
+    else
+        echo -e " \033[1;31m✖ No se encontró un repositorio Git válido en /root/joif-core.\033[0m"
+        exit 1
+    fi
 
-if [ "$SUCCESS" != "1" ]; then
-    echo -e " \033[1;31m✖ Error al actualizar el repositorio desde origin/main tras 3 intentos.\033[0m"
-    exit 1
-fi
+    if [ "$SUCCESS" != "1" ]; then
+        echo -e " \033[1;31m✖ Error al actualizar el repositorio desde origin/main tras 3 intentos.\033[0m"
+        exit 1
+    fi
 
-if [ "$SUCCESS" = "1" ]; then
     chmod +x /root/joif-core/menu.sh /root/joif-core/update.sh /root/joif-core/limitador.sh 2>/dev/null || true
     chmod -R +x /root/joif-core/core /root/joif-core/modules 2>/dev/null || true
 
@@ -48,21 +49,35 @@ if [ "$SUCCESS" = "1" ]; then
     hash -r
 
     # Instalar o sincronizar dependencias Node si falta ws o cambió package-lock.json
-    LOCK_FILE="/root/joif-core/package-lock.json"
-    LOCK_MARK="/root/joif-core/node_modules/.joif-lock.sha256"
-    NEED_NPM_INSTALL=0
+    local LOCK_FILE="/root/joif-core/package-lock.json"
+    local LOCK_MARK="/root/joif-core/node_modules/.joif-lock.sha256"
+    local NEED_NPM_INSTALL=0
     if [ ! -d /root/joif-core/node_modules/ws ]; then
         NEED_NPM_INSTALL=1
     elif [ -f "$LOCK_FILE" ] && command -v sha256sum >/dev/null 2>&1; then
+        local CUR_LOCK_HASH OLD_LOCK_HASH
         CUR_LOCK_HASH=$(sha256sum "$LOCK_FILE" 2>/dev/null | awk '{print $1}')
         OLD_LOCK_HASH=$(cat "$LOCK_MARK" 2>/dev/null || true)
         [ -n "$CUR_LOCK_HASH" ] && [ "$CUR_LOCK_HASH" != "$OLD_LOCK_HASH" ] && NEED_NPM_INSTALL=1
     fi
     if [ "$NEED_NPM_INSTALL" = "1" ] && command -v npm >/dev/null 2>&1; then
+        local total_ram_mb
+        total_ram_mb=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)
+        [[ ! "$total_ram_mb" =~ ^[0-9]+$ ]] && total_ram_mb=1024
+        if [ "$total_ram_mb" -le 1536 ] && [ -z "$(swapon --show --noheadings 2>/dev/null)" ]; then
+            echo -e " \033[1;33m[*] RAM <= 1536 MB (${total_ram_mb} MB) sin SWAP activo: habilitando SWAP automático...\033[0m"
+            bash /root/joif-core/modules/system/swap_manager.sh --auto >/dev/null 2>&1 || true
+        fi
         echo -e " \033[1;33m[*] Instalando dependencias Node actualizadas...\033[0m"
-        if npm --prefix /root/joif-core install --omit=dev --no-audit --no-fund >/dev/null 2>&1; then
+        local npm_output=""
+        if npm_output=$(npm --prefix /root/joif-core install --omit=dev --no-audit --no-fund 2>&1); then
             if [ -f "$LOCK_FILE" ] && [ -d /root/joif-core/node_modules ] && command -v sha256sum >/dev/null 2>&1; then
                 sha256sum "$LOCK_FILE" | awk '{print $1}' > "$LOCK_MARK" 2>/dev/null || true
+            fi
+        else
+            echo -e " \033[1;31m✖ Advertencia: 'npm install' falló (continuando migración SSH y servicios).\033[0m"
+            if [ -n "$npm_output" ]; then
+                echo -e " \033[1;33m$(printf '%s\n' "$npm_output" | tail -n 5)\033[0m"
             fi
         fi
     fi
@@ -70,7 +85,7 @@ if [ "$SUCCESS" = "1" ]; then
     # Asegurar hardening SSH (validado con sshd -t + rollback) y límites PAM nproc
     mkdir -p /etc/ssh/sshd_config.d /run/sshd /etc/security/limits.d
     chmod 0755 /run/sshd
-    HARDEN_CONF="/etc/ssh/sshd_config.d/90-joif-hardening.conf"
+    local HARDEN_CONF="/etc/ssh/sshd_config.d/90-joif-hardening.conf"
     if [ ! -f "$HARDEN_CONF" ]; then
         cat << 'EOF' > "$HARDEN_CONF"
 GatewayPorts no
@@ -87,7 +102,7 @@ EOF
     fi
 
     # Migrar keepalive OpenSSH legado (30s/15s -> 20s x 3) con backup, validación sshd -t y rollback
-    SSH_KEEPALIVE_CHANGED=0
+    local SSH_KEEPALIVE_CHANGED=0
     ensure_trailing_newline() {
         local f="$1"
         if [ -s "$f" ] && [ -n "$(tail -c 1 "$f" 2>/dev/null)" ]; then
@@ -119,10 +134,10 @@ EOF
     migrate_ssh_keepalive "/etc/ssh/sshd_config.d/01-password-auth.conf" "30"
     migrate_ssh_keepalive "/etc/ssh/sshd_config.d/99-vpn-speed.conf" "15"
 
-    VPN_SPEED_CONF="/etc/ssh/sshd_config.d/99-vpn-speed.conf"
+    local VPN_SPEED_CONF="/etc/ssh/sshd_config.d/99-vpn-speed.conf"
     if [ -f "$VPN_SPEED_CONF" ]; then
-        SPEED_CHANGED=0
-        SPEED_BAK="${VPN_SPEED_CONF}.bak.$(date +%s).$$"
+        local SPEED_CHANGED=0
+        local SPEED_BAK="${VPN_SPEED_CONF}.bak.$(date +%s).$$"
         if cp -a "$VPN_SPEED_CONF" "$SPEED_BAK"; then
             if grep -qE '^[[:space:]]*Ciphers[[:space:]]+chacha20-poly1305@openssh\.com,aes128-gcm@openssh\.com,aes256-gcm@openssh\.com' "$VPN_SPEED_CONF"; then
                 sed -i -E 's/^[[:space:]]*Ciphers[[:space:]]+chacha20-poly1305@openssh\.com,aes128-gcm@openssh\.com,aes256-gcm@openssh\.com/Ciphers aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com/' "$VPN_SPEED_CONF"
@@ -150,8 +165,8 @@ EOF
         systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
     fi
 
-    SYSCTL_TUNING="/etc/sysctl.d/99-vpn-tuning.conf"
-    LOWAT_RE='^([[:space:]]*)net\.ipv4\.tcp_notsent_lowat[[:space:]]*=[[:space:]]*16384([[:space:]]*(#.*)?)$'
+    local SYSCTL_TUNING="/etc/sysctl.d/99-vpn-tuning.conf"
+    local LOWAT_RE='^([[:space:]]*)net\.ipv4\.tcp_notsent_lowat[[:space:]]*=[[:space:]]*16384([[:space:]]*(#.*)?)$'
     if [ -f "$SYSCTL_TUNING" ] && grep -qE "$LOWAT_RE" "$SYSCTL_TUNING"; then
         sed -i -E "s/${LOWAT_RE}/\\1net.ipv4.tcp_notsent_lowat = 32768\\2/" "$SYSCTL_TUNING"
         sysctl -w net.ipv4.tcp_notsent_lowat=32768 >/dev/null 2>&1 || true
@@ -174,9 +189,16 @@ EOF
     fi
 
     # Asegurar Environment=NODE_ENV=production en joif.service
-    JOIF_SVC="/etc/systemd/system/joif.service"
+    local JOIF_SVC="/etc/systemd/system/joif.service"
     if [ -f "$JOIF_SVC" ] && grep -q '^\[Service\]' "$JOIF_SVC" && ! grep -qE '^[[:space:]]*Environment=.*NODE_ENV=production([[:space:]]|$)' "$JOIF_SVC"; then
         sed -i '/^\[Service\][[:space:]]*$/a Environment=NODE_ENV=production' "$JOIF_SVC"
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+
+    # Asegurar TimeoutStopSec=5 en joif-proxy.service para evitar demoras de 90s al reiniciar
+    local JOIF_PROXY_SVC="/etc/systemd/system/joif-proxy.service"
+    if [ -f "$JOIF_PROXY_SVC" ] && grep -qE '^[[:space:]]*\[Service\][[:space:]]*$' "$JOIF_PROXY_SVC" && ! grep -qE '^[[:space:]]*TimeoutStopSec=' "$JOIF_PROXY_SVC"; then
+        sed -i '/^[[:space:]]*\[Service\][[:space:]]*$/a TimeoutStopSec=5' "$JOIF_PROXY_SVC"
         systemctl daemon-reload 2>/dev/null || true
     fi
 
@@ -187,11 +209,8 @@ EOF
     systemctl is-active --quiet badvpn-7200 && systemctl restart badvpn-7200 2>/dev/null || true
     systemctl is-active --quiet joif-smartdns-watchdog && systemctl restart joif-smartdns-watchdog 2>/dev/null || true
     systemctl is-active --quiet joif-telegram && systemctl restart joif-telegram 2>/dev/null || true
-    if [ -f /etc/joif-firewall.conf ]; then
-        bash /root/joif-core/modules/network/firewall_manager.sh --apply >/dev/null 2>&1 || true
-    else
-        getent group joif_tunnels >/dev/null 2>&1 || groupadd -r joif_tunnels 2>/dev/null || true
-    fi
+    getent group joif_tunnels >/dev/null 2>&1 || groupadd -r joif_tunnels 2>/dev/null || true
+    bash /root/joif-core/modules/network/firewall_manager.sh --apply >/dev/null 2>&1 || true
 
     echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
     echo -e " \033[1;32m✔ Actualización aplicada correctamente.\033[0m"
@@ -200,7 +219,6 @@ EOF
     # Reiniciar joif.service como ÚLTIMA acción (--no-block) para no morir a mitad
     # cuando se invoca vía TRIGGER_UPDATE desde el cgroup de joif.service.
     systemctl restart --no-block joif 2>/dev/null || true
-else
-    echo -e " \033[1;31m✖ Error al actualizar el repositorio.\033[0m"
-    exit 1
-fi
+}
+
+main "$@"

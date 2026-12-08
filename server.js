@@ -206,7 +206,7 @@ app.post('/api/users/:username/config', authMiddleware, async (req, res) => {
     const nativeName = security.linuxName(user.username);
     const config = { schema_version: 1, protocol: 'ssh', server_string: host + ':22@' + nativeName + ':' + user.password, udpgw_ports: '7300', payload: '', sni_host: '', use_payload: false, use_ssl: false, is_locked: true, author_note: 'Cuenta SSH', hwid: user.hwid || '', use_hwid_auth: false, auth_user: nativeName, auth_pass: user.password };
     res.set('Cache-Control', 'no-store').json({ data: require('./joif').encrypt(config) });
-  } catch (_) { res.status(500).json({ error: 'No se pudo generar la configuración.' }); }
+  } catch (err) { return sendInternalError(res, 'POST /api/users/:username/config', err); }
 });
 
 // Obtener todos los usuarios (enriquecidos con conexiones en vivo y tráfico formateado)
@@ -243,6 +243,7 @@ app.get('/api/users', authMiddleware, async (req, res) => {
 });
 
 // Crear usuario (Registra en DB y ejecuta comando en Linux)
+const ALLOWED_TUNNEL_SHELLS = new Set(['/bin/false', '/usr/sbin/nologin', '/sbin/nologin']);
 app.post('/api/users', authMiddleware, async (req, res) => {
   if (rejectIfManaged(res)) return;
   let account, dataLimitBytes = 0;
@@ -250,51 +251,65 @@ app.post('/api/users', authMiddleware, async (req, res) => {
     account = security.validateAccount(req.body || {});
     dataLimitBytes = typeof security.parseDataLimitBytes === 'function' ? security.parseDataLimitBytes(req.body || {}) : 0;
   } catch (e) { return res.status(400).json({ error: e.message }); }
-  let created = false;
   try {
-    const exists = await db.query('SELECT id FROM users WHERE username = ? OR (hwid IS NOT NULL AND hwid = ?)', [account.username, account.hwid || account.username]);
-    if (exists.rowCount) return res.status(409).json({ error: 'La cuenta ya existe.' });
-    if (process.platform === 'linux') {
-      const grpArgs = typeof security.tunnelGroupArgs === 'function' ? security.tunnelGroupArgs() : [];
-      await withLinuxMutex(async () => {
-        try {
-          await security.run('sudo', ['-n', 'useradd', '-M', '-s', '/bin/false', ...grpArgs, '--badname', '--', account.nativeName]);
-          created = true;
-        } catch (err) {
+    const out = await withLinuxMutex(async () => {
+      const exists = await db.query(
+        'SELECT id FROM users WHERE username = ? COLLATE NOCASE OR (hwid IS NOT NULL AND hwid = ? COLLATE NOCASE)',
+        [account.username, account.hwid || account.username]
+      );
+      if (exists.rowCount) return { conflict: true };
+
+      let created = false;
+      try {
+        if (process.platform === 'linux') {
+          const grpArgs = typeof security.tunnelGroupArgs === 'function' ? security.tunnelGroupArgs() : [];
           try {
-            await security.run('sudo', ['-n', 'useradd', '-M', '-s', '/bin/false', ...grpArgs, '--', account.nativeName]);
+            await security.run('sudo', ['-n', 'useradd', '-M', '-s', '/bin/false', ...grpArgs, '--badname', '--', account.nativeName]);
             created = true;
-          } catch (_) {}
-          let existsOnLinux = false;
-          let passwdLine = '';
-          try {
-            passwdLine = await security.run('getent', ['passwd', account.nativeName]);
-            existsOnLinux = true;
-          } catch (_) {}
-          if (existsOnLinux && !created) {
-            const uid = Number(String(passwdLine || '').trim().split(':')[2]);
-            if (!(Number.isInteger(uid) && uid >= 1000 && uid < 65534)) {
-              const sysErr = new Error('Nombre de usuario reservado por el sistema operativo.');
-              sysErr.statusCode = 403;
-              throw sysErr;
+          } catch (err) {
+            try {
+              await security.run('sudo', ['-n', 'useradd', '-M', '-s', '/bin/false', ...grpArgs, '--', account.nativeName]);
+              created = true;
+            } catch (_) {}
+            let existsOnLinux = false;
+            let passwdLine = '';
+            try {
+              passwdLine = await security.run('getent', ['passwd', account.nativeName]);
+              existsOnLinux = true;
+            } catch (_) {}
+            if (existsOnLinux && !created) {
+              const fields = String(passwdLine || '').trim().split(':');
+              const uid = Number(fields[2]);
+              const shell = String(fields[6] || '').trim();
+              if (!(Number.isInteger(uid) && uid >= 1000 && uid < 65534) || !ALLOWED_TUNNEL_SHELLS.has(shell)) {
+                const sysErr = new Error('Nombre de usuario reservado por el sistema operativo.');
+                sysErr.statusCode = 403;
+                throw sysErr;
+              }
             }
+            if (!existsOnLinux && !created) throw err;
           }
-          if (!existsOnLinux && !created) throw err;
+          const chpasswdArgs = account.isHashed ? ['-n', 'chpasswd', '-e'] : ['-n', 'chpasswd'];
+          await security.run('sudo', chpasswdArgs, account.nativeName + ':' + account.password + '\n');
+          await security.run('sudo', ['-n', 'chage', '-E', account.date, '--', account.nativeName]);
         }
-        const chpasswdArgs = account.isHashed ? ['-n', 'chpasswd', '-e'] : ['-n', 'chpasswd'];
-        await security.run('sudo', chpasswdArgs, account.nativeName + ':' + account.password + '\n');
-        await security.run('sudo', ['-n', 'chage', '-E', account.date, '--', account.nativeName]);
-      });
-    }
-    const result = await db.query(
-      'INSERT INTO users (username, password, expiration_date, expires_at_ms, max_connections, hwid, alias, data_limit_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [account.username, account.password, account.expiresAt, account.expiresAtMs || Date.parse(account.expiresAt), account.connections, account.hwid, account.alias, dataLimitBytes]
-    );
+        const result = await db.query(
+          'INSERT INTO users (username, password, expiration_date, expires_at_ms, max_connections, hwid, alias, data_limit_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          [account.username, account.password, account.expiresAt, account.expiresAtMs || Date.parse(account.expiresAt), account.connections, account.hwid, account.alias, dataLimitBytes]
+        );
+        return { conflict: false, result };
+      } catch (innerErr) {
+        if (created) {
+          try { await security.run('sudo', ['-n', 'userdel', '-f', '--', account.nativeName]); } catch (_) { console.error('Requiere reconciliar cuenta Linux después de un alta fallida.'); }
+        }
+        throw innerErr;
+      }
+    });
+
+    if (out.conflict) return res.status(409).json({ error: 'La cuenta ya existe.' });
+    const result = out.result;
     res.status(201).json({ message: 'Usuario creado con éxito', id: result.lastID, username: account.username, alias: account.alias, data_limit_bytes: dataLimitBytes });
   } catch (e) {
-    if (created) {
-      try { await withLinuxMutex(() => security.run('sudo', ['-n', 'userdel', '-f', '--', account.nativeName])); } catch (_) { console.error('Requiere reconciliar cuenta Linux después de un alta fallida.'); }
-    }
     if (e && e.statusCode === 403) {
       return res.status(403).json({ error: e.message });
     }
@@ -511,6 +526,90 @@ app.post('/api/users/purge-demos', authMiddleware, async (req, res) => {
 });
 
 // Telemetría real y estado de servicios del nodo (para Panel Web y monitoreo)
+const DEFAULT_SYSTEM_SERVICES = {
+  ssh: false,
+  joif_api: true,
+  ws_proxy: false,
+  stunnel: false,
+  badvpn_7300: false,
+  badvpn_7200: false,
+  limitador: false,
+  bbr: false,
+  smartdns: false,
+  firewall: false
+};
+let systemProbeCache = { at: 0, onlineConnections: 0, services: { ...DEFAULT_SYSTEM_SERVICES } };
+let systemProbePending = null;
+
+async function probeLinuxSystemStatus() {
+  if (Date.now() - systemProbeCache.at <= 5000) {
+    return systemProbeCache;
+  }
+  if (systemProbePending) return systemProbePending;
+
+  systemProbePending = (async () => {
+    const isActive = async (svc) => {
+      try { await security.run('systemctl', ['is-active', '--quiet', svc]); return true; } catch (_) { return false; }
+    };
+    const checkIptables = async (args) => {
+      try { await security.run('iptables', args); return true; } catch (_) { return false; }
+    };
+    const [
+      onlineConnections,
+      sshOk,
+      sshdOk,
+      wsProxyOk,
+      stunnelOk,
+      badvpn7300Ok,
+      badvpn7200Ok,
+      limitadorOk,
+      bbrOk,
+      smartdnsOk,
+      fwChecks
+    ] = await Promise.all([
+      security.run('ps', ['-eo', 'user:32,pid,etimes,args'])
+        .then((psOut) => (typeof security.sessionPids === 'function' ? security.sessionPids(psOut).length : 0))
+        .catch(() => 0),
+      isActive('ssh'),
+      isActive('sshd'),
+      isActive('joif-proxy'),
+      isActive('stunnel4'),
+      isActive('badvpn-7300'),
+      isActive('badvpn-7200'),
+      isActive('joif-limitador'),
+      security.run('sysctl', ['-n', 'net.ipv4.tcp_congestion_control'])
+        .then((cc) => String(cc).trim() === 'bbr')
+        .catch(() => false),
+      checkIptables(['-t', 'nat', '-C', 'OUTPUT', '-j', 'JOIF_SMARTDNS_OUT']),
+      Promise.all(['JOIF_FW_TORRENT', 'JOIF_FW_SPAM', 'JOIF_FW_SSRF', 'JOIF_FW_CUSTOM'].map((fwChain) =>
+        checkIptables(['-C', 'OUTPUT', '-j', fwChain])
+      ))
+    ]);
+
+    systemProbeCache = {
+      at: Date.now(),
+      onlineConnections,
+      services: {
+        ssh: sshOk || sshdOk,
+        joif_api: true,
+        ws_proxy: wsProxyOk,
+        stunnel: stunnelOk,
+        badvpn_7300: badvpn7300Ok,
+        badvpn_7200: badvpn7200Ok,
+        limitador: limitadorOk,
+        bbr: bbrOk,
+        smartdns: smartdnsOk,
+        firewall: fwChecks.some(Boolean)
+      }
+    };
+    return systemProbeCache;
+  })().finally(() => {
+    systemProbePending = null;
+  });
+
+  return systemProbePending;
+}
+
 app.get('/api/system/status', authMiddleware, async (req, res) => {
   try {
     if (trafficCollector) {
@@ -530,49 +629,12 @@ app.get('/api/system/status', authMiddleware, async (req, res) => {
     }
 
     let onlineConnections = 0;
-    const services = {
-      ssh: false,
-      joif_api: true,
-      ws_proxy: false,
-      stunnel: false,
-      badvpn_7300: false,
-      badvpn_7200: false,
-      limitador: false,
-      bbr: false,
-      smartdns: false,
-      firewall: false
-    };
+    let services = { ...DEFAULT_SYSTEM_SERVICES };
 
     if (process.platform === 'linux') {
-      try {
-        const psOut = await security.run('ps', ['-eo', 'user:32,pid,etimes,args']);
-        onlineConnections = security.sessionPids(psOut).length;
-      } catch (_) {}
-
-      const isActive = async (svc) => {
-        try { await security.run('systemctl', ['is-active', '--quiet', svc]); return true; } catch (_) { return false; }
-      };
-      services.ssh = (await isActive('ssh')) || (await isActive('sshd'));
-      services.ws_proxy = await isActive('joif-proxy');
-      services.stunnel = await isActive('stunnel4');
-      services.badvpn_7300 = await isActive('badvpn-7300');
-      services.badvpn_7200 = await isActive('badvpn-7200');
-      services.limitador = await isActive('joif-limitador');
-      try {
-        const cc = await security.run('sysctl', ['-n', 'net.ipv4.tcp_congestion_control']);
-        services.bbr = cc.trim() === 'bbr';
-      } catch (_) {}
-      try {
-        await security.run('iptables', ['-t', 'nat', '-C', 'OUTPUT', '-j', 'JOIF_SMARTDNS_OUT']);
-        services.smartdns = true;
-      } catch (_) {}
-      for (const fwChain of ['JOIF_FW_TORRENT', 'JOIF_FW_SPAM', 'JOIF_FW_SSRF', 'JOIF_FW_CUSTOM']) {
-        try {
-          await security.run('iptables', ['-C', 'OUTPUT', '-j', fwChain]);
-          services.firewall = true;
-          break;
-        } catch (_) {}
-      }
+      const probed = await probeLinuxSystemStatus();
+      onlineConnections = probed.onlineConnections;
+      services = { ...probed.services };
     }
 
     res.json({

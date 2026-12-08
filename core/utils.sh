@@ -51,13 +51,9 @@ is_managed_mode() {
         done < "$env_file"
     fi
 
-    if [ "${op_mode^^}" = "MANAGED" ]; then
-        return 0
-    fi
-    if [ -n "$sync_url" ] && [ -n "$node_token" ]; then
-        return 0
-    fi
-    return 1
+    # Igual que backend-security.js getOperatingMode(): OPERATING_MODE por sí solo no activa MANAGED sin URL y TOKEN
+    : "$op_mode"
+    [ -n "$sync_url" ] && [ -n "$node_token" ]
 }
 
 # =========================================================================
@@ -184,13 +180,20 @@ get_sys_info() {
 }
 
 get_api_port() {
+    local env_file="${JOIF_ENV:-/root/joif-core/.env}"
     local p
-    p=$(grep -m1 '^PORT=' "$JOIF_ENV" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n ')
+    p=$(grep -m1 '^PORT=' "$env_file" 2>/dev/null | cut -d'=' -f2- | tr -d "\"'\r\n ")
     echo "${p:-3000}"
 }
 
 get_api_key() {
-    grep -m1 '^API_KEY=' "$JOIF_ENV" 2>/dev/null | cut -d'=' -f2- | tr -d '"\r\n '
+    local env_file="${JOIF_ENV:-/root/joif-core/.env}"
+    local key
+    key=$(grep -m1 '^API_KEY=' "$env_file" 2>/dev/null | cut -d'=' -f2- | tr -d "\"'\r\n ")
+    if [ -z "$key" ]; then
+        key=$(grep -m1 '^NODE_API_SECRET=' "$env_file" 2>/dev/null | cut -d'=' -f2- | tr -d "\"'\r\n ")
+    fi
+    echo "$key"
 }
 
 generate_random_api_key() {

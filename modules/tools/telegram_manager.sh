@@ -21,6 +21,10 @@ set_env_tg() {
     chmod 600 "$ENV_FILE" 2>/dev/null || true
 }
 
+is_valid_telegram_admin_id() {
+    [[ "${1:-}" =~ ^-?[0-9]+$ ]]
+}
+
 activar_bot() {
     ui_title "ACTIVAR BOT DE TELEGRAM [MODO ALFA]"
     echo -e "  ${gray}1. Crea tu bot en @BotFather y copia el Token.${plain}"
@@ -41,6 +45,10 @@ activar_bot() {
     if [ -z "$in_token" ] || [ -z "$in_admin" ]; then
         echo -e "\n  ${red}✖ Debes ingresar tanto el TOKEN como tu ADMIN_ID.${plain}"
         pause; return
+    fi
+    if ! is_valid_telegram_admin_id "$in_admin"; then
+        echo -e "\n  ${red}✖ TELEGRAM_ADMIN_ID inválido (debe ser numérico, ej: 123456789 o -1001234567890).${plain}"
+        pause; return 1
     fi
 
     set_env_tg "TELEGRAM_BOT_TOKEN" "$in_token"
@@ -88,29 +96,35 @@ desactivar_bot() {
     pause
 }
 
-while true; do
-    draw_header
-    tg_st="${red}[OFF]${plain}"
-    systemctl is-active --quiet joif-telegram 2>/dev/null && tg_st="${green}[ON]${plain}"
-    echo -e "  ${yellow}BOT DE ADMINISTRACIÓN Y ALERTAS TELEGRAM [ALFA]${plain}"
-    echo -e "  ${white}Estado actual: ${tg_st}"
-    ui_subline
-    echo -e "  ${green}[1]${plain} Activar / Configurar Token y Admin ID"
-    echo -e "  ${red}[2]${plain} Desactivar Bot de Telegram"
-    echo -e "  ${cyan}[3]${plain} Ver últimos logs del Bot"
-    echo -e "  ${white}[0]${plain} Volver"
-    ui_line
-    read -r -p "$(echo -e "${white}Selecciona una opción: ${plain}")" opt_tg
+menu_telegram() {
+    while true; do
+        draw_header
+        tg_st="${red}[OFF]${plain}"
+        systemctl is-active --quiet joif-telegram 2>/dev/null && tg_st="${green}[ON]${plain}"
+        echo -e "  ${yellow}BOT DE ADMINISTRACIÓN Y ALERTAS TELEGRAM [ALFA]${plain}"
+        echo -e "  ${white}Estado actual: ${tg_st}"
+        ui_subline
+        echo -e "  ${green}[1]${plain} Activar / Configurar Token y Admin ID"
+        echo -e "  ${red}[2]${plain} Desactivar Bot de Telegram"
+        echo -e "  ${cyan}[3]${plain} Ver últimos logs del Bot"
+        echo -e "  ${white}[0]${plain} Volver"
+        ui_line
+        read -r -p "$(echo -e "${white}Selecciona una opción: ${plain}")" opt_tg
 
-    case "$opt_tg" in
-        1) activar_bot ;;
-        2) desactivar_bot ;;
-        3)
-            ui_title "LOGS DEL BOT DE TELEGRAM"
-            journalctl -u joif-telegram -n 25 --no-pager 2>/dev/null || echo "  Sin registros."
-            pause
-            ;;
-        0|00|"") break ;;
-        *) echo -e "  ${red}Opción inválida.${plain}"; sleep 1 ;;
-    esac
-done
+        case "$opt_tg" in
+            1) activar_bot ;;
+            2) desactivar_bot ;;
+            3)
+                ui_title "LOGS DEL BOT DE TELEGRAM"
+                journalctl -u joif-telegram -n 25 --no-pager 2>/dev/null || echo "  Sin registros."
+                pause
+                ;;
+            0|00|"") break ;;
+            *) echo -e "  ${red}Opción inválida.${plain}"; sleep 1 ;;
+        esac
+    done
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    menu_telegram "$@"
+fi

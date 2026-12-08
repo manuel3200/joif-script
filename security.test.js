@@ -1,4 +1,4 @@
-const {test}=require('node:test'), assert=require('node:assert/strict'), fs=require('node:fs'), os=require('node:os'), path=require('node:path');
+const {test}=require('node:test'), assert=require('node:assert/strict'), fs=require('node:fs'), os=require('node:os'), path=require('node:path'), {execFileSync}=require('node:child_process');
 const security=require('./backend-security');
 function fixture(t) { const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mivpn-stage2-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true })); return dir; }
 test('account validation prevents command injection and invalid dates', () => {
@@ -376,4 +376,485 @@ test('M-05: validateUserPatch accepts 64-char hex HWID and derives nativeUsernam
 
   assert.throws(() => security.validateUserPatch({ hwid: 'bad hwid!' }, existing));
   assert.throws(() => security.validateUserPatch({ hwid: 'x'.repeat(129) }, existing));
+});
+
+function resolveBashBin() {
+  if (process.platform === 'win32') {
+    for (const cand of [
+      'C:\\Program Files\\Git\\bin\\bash.exe',
+      'C:\\Program Files (x86)\\Git\\bin\\bash.exe'
+    ]) {
+      if (fs.existsSync(cand)) return cand;
+    }
+  }
+  return 'bash';
+}
+
+function runBash(script, extraEnv = {}) {
+  return execFileSync(resolveBashBin(), ['-c', script], {
+    cwd: __dirname,
+    env: { ...process.env, ...extraEnv },
+    encoding: 'utf8'
+  });
+}
+
+const ALL_17_SHELL_SCRIPTS = [
+  'setup',
+  'update.sh',
+  'menu.sh',
+  'limitador.sh',
+  'core/utils.sh',
+  'modules/network/firewall_manager.sh',
+  'modules/network/protocol_manager.sh',
+  'modules/network/smartdns_client.sh',
+  'modules/system/autostart_manager.sh',
+  'modules/system/cleaner.sh',
+  'modules/system/network_tuning.sh',
+  'modules/system/swap_manager.sh',
+  'modules/system/uninstall.sh',
+  'modules/tools/autolink.sh',
+  'modules/tools/backup_manager.sh',
+  'modules/tools/telegram_manager.sh',
+  'modules/users/user_manager.sh'
+];
+
+test('Shell audit: 17/17 scripts use pure LF and pass bash -n', () => {
+  assert.equal(ALL_17_SHELL_SCRIPTS.length, 17);
+  const bashBin = resolveBashBin();
+  for (const rel of ALL_17_SHELL_SCRIPTS) {
+    const abs = path.join(__dirname, rel);
+    const raw = fs.readFileSync(abs, 'utf8');
+    assert.equal(raw.includes('\r'), false, `${rel} contiene bytes CR (\\r)`);
+    execFileSync(bashBin, ['-n', rel], { cwd: __dirname, encoding: 'utf8' });
+  }
+});
+
+test('Git Bash: is_managed_mode() in utils.sh and limitador.sh aligns with backend-security and get_api_key() falls back to NODE_API_SECRET', t => {
+  const dir = fixture(t);
+  const envFile = path.join(dir, '.env');
+
+  // 1. OPERATING_MODE=MANAGED sin URL/TOKEN -> STANDALONE en utils.sh, limitador.sh y JS
+  fs.writeFileSync(envFile, 'OPERATING_MODE=MANAGED\n', 'utf8');
+  assert.equal(security.getOperatingMode({ OPERATING_MODE: 'MANAGED' }), 'STANDALONE');
+  const outOnlyOp = runBash(
+    'source ./core/utils.sh; is_managed_mode && echo MANAGED || echo STANDALONE; ' +
+    'source ./limitador.sh; is_managed_mode && echo MANAGED || echo STANDALONE',
+    { JOIF_ENV: envFile }
+  ).trim().split(/\r?\n/);
+  assert.deepEqual(outOnlyOp, ['STANDALONE', 'STANDALONE']);
+
+  // 2. Solo AUSPEX_SYNC_URL sin token -> STANDALONE
+  fs.writeFileSync(envFile, 'AUSPEX_SYNC_URL="wss://sync.joif.net/ws/node"\n', 'utf8');
+  const outOnlyUrl = runBash(
+    'source ./core/utils.sh; is_managed_mode && echo MANAGED || echo STANDALONE; ' +
+    'source ./limitador.sh; is_managed_mode && echo MANAGED || echo STANDALONE',
+    { JOIF_ENV: envFile }
+  ).trim().split(/\r?\n/);
+  assert.deepEqual(outOnlyUrl, ['STANDALONE', 'STANDALONE']);
+
+  // 3. AUSPEX_SYNC_URL y AUSPEX_NODE_TOKEN con espacios/comillas + fallback NODE_API_SECRET
+  fs.writeFileSync(
+    envFile,
+    'AUSPEX_SYNC_URL = " wss://sync.joif.net/ws/node "\nAUSPEX_NODE_TOKEN = \' tok-123 \'\nNODE_API_SECRET="fallback-secret-99"\n',
+    'utf8'
+  );
+  const outManaged = runBash(
+    'source ./core/utils.sh; is_managed_mode && echo MANAGED || echo STANDALONE; get_api_key; ' +
+    'source ./limitador.sh; is_managed_mode && echo MANAGED || echo STANDALONE',
+    { JOIF_ENV: envFile }
+  ).trim().split(/\r?\n/);
+  assert.deepEqual(outManaged, ['MANAGED', 'fallback-secret-99', 'MANAGED']);
+
+  // 4. API_KEY tiene prioridad sobre NODE_API_SECRET
+  fs.writeFileSync(envFile, 'API_KEY="primary-key"\nNODE_API_SECRET="fallback-secret-99"\n', 'utf8');
+  const keyPrimary = runBash('source ./core/utils.sh; get_api_key', { JOIF_ENV: envFile }).trim();
+  assert.equal(keyPrimary, 'primary-key');
+});
+
+test('Git Bash: normalize_gb_limit() normalizes decimals/commas and crear_usuario rejects invalid non-numeric input', () => {
+  const out = runBash(`
+    source ./modules/users/user_manager.sh
+    for v in "" "   " "0" "000" "05" "08" "10,5" ".5" ",5" "00.75"; do
+      res=$(normalize_gb_limit "$v") || { echo "FAIL:$v"; exit 1; }
+      echo "OK:$res"
+    done
+    for bad in "abc" "-5" "10." "1,2,3" "10 5"; do
+      if normalize_gb_limit "$bad" >/dev/null 2>&1; then
+        echo "BAD_ACCEPTED:$bad"
+        exit 1
+      fi
+      echo "REJECTED:$bad"
+    done
+  `).trim().split(/\r?\n/);
+  assert.deepEqual(out, [
+    'OK:0', 'OK:0', 'OK:0', 'OK:0', 'OK:5', 'OK:8', 'OK:10.5', 'OK:0.5', 'OK:0.5', 'OK:0.75',
+    'REJECTED:abc', 'REJECTED:-5', 'REJECTED:10.', 'REJECTED:1,2,3', 'REJECTED:10 5'
+  ]);
+
+  const rejectedCreate = runBash(`
+    source ./modules/users/user_manager.sh
+    is_managed_mode() { return 1; }
+    ui_title() { :; }
+    ui_subline() { :; }
+    sleep() { :; }
+    joif_api_call() { echo "API_CALLED_UNEXPECTEDLY"; return 1; }
+    date() { echo "2099-01-01T00:00:00+00:00"; }
+    printf '1\\nalice\\nsecret123\\n30\\n1\\nno-es-numero\\n' | crear_usuario
+  `);
+  assert.equal(rejectedCreate.includes('API_CALLED_UNEXPECTEDLY'), false);
+  assert.match(rejectedCreate, /inválido/i);
+});
+
+test('Git Bash: user_manager.sh \\x1f parser preserves columns when alias or hwid is empty', () => {
+  const userMgr = fs.readFileSync(path.join(__dirname, 'modules', 'users', 'user_manager.sh'), 'utf8');
+  assert.equal((userMgr.match(/IFS=\$'\\x1f' read/g) || []).length >= 3, true);
+  assert.equal((userMgr.match(/join\("\\u001f"\)/g) || []).length >= 3, true);
+
+  const sampleUsers = JSON.stringify([
+    {
+      username: 'alice',
+      alias: '',
+      expiration_date: '2099-12-31T00:00:00Z',
+      max_connections: 2,
+      active_connections: 3,
+      time_online: '00:12:34',
+      gb_used: '1.25 GB',
+      status: 'active',
+      hwid: ''
+    },
+    {
+      username: 'h_bob',
+      alias: '',
+      expiration_date: '2099-12-31T00:00:00Z',
+      max_connections: 1,
+      active_connections: 0,
+      time_online: '00:00:00',
+      gb_used: '0.00 MB',
+      status: 'revoked',
+      hwid: 'HWID-999'
+    }
+  ]);
+
+  const out = runBash(`
+    source ./modules/users/user_manager.sh
+    ui_title() { :; }
+    ui_subline() { :; }
+    pause() { :; }
+    sleep() { :; }
+    joif_api_call() {
+      API_HTTP_CODE="200"
+      API_BODY="$MOCK_USERS_JSON"
+    }
+    jq() {
+      local mode="raw"
+      if [ "\${1:-}" = "-r" ] || [ "\${1:-}" = "-c" ]; then shift; fi
+      if [ "\${1:-}" = "--arg" ]; then
+        local target="$3"
+        node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); const t=process.argv[1]; const hit=d.find(u=>u.username===t||u.alias===t||u.hwid===t); if(hit) console.log(JSON.stringify(hit));" "$target"
+        return 0
+      fi
+      local expr="\${1:-}"
+      node -e '
+        const data = JSON.parse(require("fs").readFileSync(0, "utf8"));
+        const expr = process.argv[1];
+        if (expr === "length") { console.log(data.length); process.exit(0); }
+        if (expr === ".username") { console.log(data.username || ""); process.exit(0); }
+        const clean = v => String(v ?? "").replace(/[\\r\\n\\u001f]/g, " ");
+        if (expr.includes("select((.active_connections // 0) > 0)")) {
+          for (const u of data.filter(x => (x.active_connections || 0) > 0)) {
+            console.log([u.username||"", u.alias||"", String(u.active_connections||0), String(u.max_connections||0), u.time_online||"00:00:00", u.gb_used||"0.00 MB"].map(clean).join("\\u001f"));
+          }
+        } else if (expr.includes(".expiration_date")) {
+          for (const u of data) {
+            console.log([u.username||"", u.alias||"", u.expiration_date||"", String(u.max_connections||0), String(u.active_connections||0), u.gb_used||"0.00 MB", u.status||"", u.hwid||""].map(clean).join("\\u001f"));
+          }
+        } else {
+          for (const u of data) {
+            console.log([u.username||"", u.alias||"", u.status||"", u.hwid||""].map(clean).join("\\u001f"));
+          }
+        }
+      ' "$expr"
+    }
+    echo "===LISTAR==="
+    listar_usuarios
+    echo "===MONITOR==="
+    monitor_conectados
+    echo "===SELECT==="
+    seleccionar_usuario_desde_api <<< "1"
+    echo "SEL=$SELECTED_USER"
+  `, { MOCK_USERS_JSON: sampleUsers });
+
+  const plain = out.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+  assert.match(plain, /alice\s+31\/12\/2099\s+3\/2\s+1\.25 GB\s+ACTIVO/);
+  assert.match(plain, /h_bob\s+31\/12\/2099\s+0\/1\s+0\.00 MB\s+BLOQ/);
+  assert.match(plain, /└ HWID: HWID-999/);
+  assert.match(plain, /===MONITOR===[\s\S]*alice\s+3\/2\s+00:12:34\s+1\.25 GB/);
+  assert.match(plain, /\[ 1\] alice\s+\[ACTIVO\]/);
+  assert.match(plain, /\[ 2\] h_bob\s+\[BLOQ\]\s+\[HWID\]/);
+  assert.match(plain, /SEL=alice/);
+});
+
+test('Git Bash: protocol_manager.sh & update.sh enforce TimeoutStopSec=5, HWM 1048576, port != 22, main() self-overwrite safety, swap --auto and legacy firewall --apply', t => {
+  const protocolScript = fs.readFileSync(path.join(__dirname, 'modules', 'network', 'protocol_manager.sh'), 'utf8');
+  const updateScript = fs.readFileSync(path.join(__dirname, 'update.sh'), 'utf8');
+
+  assert.match(protocolScript, /TimeoutStopSec=5/);
+  assert.match(protocolScript, /4096-1048576/);
+  assert.match(protocolScript, /10#\$cur_hwm/);
+  assert.match(protocolScript, /10#\$new_hwm/);
+  assert.match(protocolScript, /sanitize_proxy_ports "\$cur_ports"/);
+
+  const portTest = runBash(`
+    source ./modules/network/protocol_manager.sh
+    sanitize_proxy_ports "080, 8080, 080"
+    if sanitize_proxy_ports "80,22,443" >/dev/null 2>&1; then exit 1; fi
+    if sanitize_proxy_ports "022" >/dev/null 2>&1; then exit 1; fi
+    echo "PORTS_OK"
+  `).trim().split(/\r?\n/);
+  assert.deepEqual(portTest, ['80,8080', 'PORTS_OK']);
+
+  // Verificar main() en update.sh con auto-sobrescritura simulada, RAM<=1536 sin swap, fallo npm install, TimeoutStopSec=5 y firewall legacy
+  assert.match(updateScript, /^main\(\)\s*\{/m);
+  assert.match(updateScript, /\nmain "\$@"\n?$/);
+
+  const dir = fixture(t);
+  const repoDir = path.join(dir, 'joif-core');
+  const binDir = path.join(dir, 'bin');
+  const etcDir = path.join(dir, 'etc');
+  const callsLog = path.join(dir, 'calls.log');
+  fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, 'core'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, 'modules', 'system'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, 'modules', 'network'), { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(etcDir, { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'menu.sh'), '#!/bin/bash\n', 'utf8');
+  fs.writeFileSync(path.join(repoDir, 'limitador.sh'), '#!/bin/bash\n', 'utf8');
+  fs.writeFileSync(path.join(repoDir, 'modules', 'system', 'network_tuning.sh'), '#!/bin/bash\n', 'utf8');
+  fs.writeFileSync(path.join(repoDir, 'modules', 'network', 'smartdns_client.sh'), '#!/bin/bash\n', 'utf8');
+
+  const proxySvc = path.join(etcDir, 'joif-proxy.service');
+  fs.writeFileSync(proxySvc, '[Unit]\nDescription=Proxy\n\n[Service]\nType=simple\nExecStart=/usr/bin/node proxy.js\n\n[Install]\nWantedBy=multi-user.target\n', 'utf8');
+  const meminfoFile = path.join(dir, 'meminfo');
+  fs.writeFileSync(meminfoFile, 'MemTotal:        1024000 kB\n', 'utf8');
+
+  const toPosix = p => p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`);
+  const repoPosix = toPosix(repoDir);
+  const proxyPosix = toPosix(proxySvc);
+  const meminfoPosix = toPosix(meminfoFile);
+  const callsPosix = toPosix(callsLog);
+  const updateCopy = path.join(repoDir, 'update.sh');
+
+  let patched = updateScript
+    .replaceAll('/root/joif-core', repoPosix)
+    .replaceAll('/etc/systemd/system/joif-proxy.service', proxyPosix)
+    .replaceAll('/etc/systemd/system/joif.service', toPosix(path.join(etcDir, 'joif.service')))
+    .replaceAll('/etc/systemd/system/joif-api.service', toPosix(path.join(etcDir, 'joif-api.service')))
+    .replaceAll('/etc/ssh/sshd_config.d', toPosix(path.join(etcDir, 'sshd_config.d')))
+    .replaceAll('/run/sshd', toPosix(path.join(dir, 'run_sshd')))
+    .replaceAll('/etc/security/limits.d', toPosix(path.join(etcDir, 'limits.d')))
+    .replaceAll('/etc/sysctl.d/99-vpn-tuning.conf', toPosix(path.join(etcDir, '99-vpn-tuning.conf')))
+    .replaceAll('/proc/meminfo', meminfoPosix)
+    .replaceAll('/usr/local/bin/', `${toPosix(path.join(dir, 'ulbin'))}/`)
+    .replaceAll('/usr/bin/', `${toPosix(path.join(dir, 'ubin'))}/`)
+    .replaceAll('/bin/menu', toPosix(path.join(dir, 'bin_menu')))
+    .replaceAll('/root/.bashrc', toPosix(path.join(dir, 'bashrc')));
+  fs.mkdirSync(path.join(dir, 'ulbin'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'ubin'), { recursive: true });
+  fs.writeFileSync(updateCopy, patched, 'utf8');
+
+  fs.writeFileSync(
+    path.join(repoDir, 'modules', 'system', 'swap_manager.sh'),
+    `#!/bin/bash\necho "SWAP_AUTO:$*" >> "${callsPosix}"\n`,
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(repoDir, 'modules', 'network', 'firewall_manager.sh'),
+    `#!/bin/bash\necho "FW_APPLY:$*" >> "${callsPosix}"\n`,
+    'utf8'
+  );
+
+  // Stubs de sistema (incluyendo git reset --hard que sobrescribe update.sh al vuelo)
+  const writeStub = (name, body) => fs.writeFileSync(path.join(binDir, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+  writeStub('clear', 'exit 0');
+  writeStub('systemctl', 'exit 0');
+  writeStub('sshd', 'exit 0');
+  writeStub('swapon', 'exit 0');
+  writeStub('getent', 'exit 0');
+  writeStub('groupadd', 'exit 0');
+  writeStub('git', `if [ "$1" = "reset" ]; then printf '#!/bin/bash\\nTRUNCATED_MID_RUN (syntax error\\n' > "${toPosix(updateCopy)}"; fi\necho "GIT:$*" >> "${callsPosix}"\nexit 0`);
+  writeStub('npm', `echo "NPM:$*" >> "${callsPosix}"\necho "ERR_OOM_TEST" >&2\nexit 1`);
+
+  const runOut = execFileSync(
+    resolveBashBin(),
+    ['-c', 'export PATH="$1:$PATH"; "$2"', '_', toPosix(binDir), toPosix(updateCopy)],
+    {
+      cwd: dir,
+      env: { ...process.env },
+      encoding: 'utf8'
+    }
+  );
+
+  const calls = fs.readFileSync(callsLog, 'utf8');
+  assert.ok(calls.indexOf('SWAP_AUTO:--auto') >= 0, 'swap_manager.sh --auto debe invocarse con RAM <= 1536 MB y sin swap');
+  assert.ok(calls.indexOf('SWAP_AUTO:--auto') < calls.indexOf('NPM:'), 'swap_manager.sh --auto debe ejecutarse antes de npm install');
+  assert.ok(calls.includes('FW_APPLY:--apply'), 'firewall_manager.sh --apply debe invocarse aunque no exista /etc/joif-firewall.conf');
+  assert.match(runOut, /Advertencia: 'npm install' falló/);
+  assert.match(runOut, /Actualización aplicada correctamente/);
+
+  const patchedSvc = fs.readFileSync(proxySvc, 'utf8');
+  assert.match(patchedSvc, /^\[Service\]\r?\nTimeoutStopSec=5\r?\n/m);
+});
+
+test('Git Bash: octal 10# parsing, swapoff verification, autolink MANAGED->STANDALONE, SSH ciphers, telegram ID and uninstall safety', t => {
+  // 1. smartdns_client.sh is_valid_ipv4 con 08/09/010 sin errores octales
+  const ipv4Out = runBash(`
+    source ./modules/network/smartdns_client.sh
+    is_valid_ipv4 "186.122.177.239" && echo "V_OK"
+    is_valid_ipv4 "0.0.0.0" && echo "V_ZERO_OK"
+    for bad in "192.168.08.1" "192.168.09.1" "192.168.010.1" "256.1.1.1"; do
+      if is_valid_ipv4 "$bad" 2>err.tmp; then echo "BAD:$bad"; exit 1; fi
+      if [ -s err.tmp ]; then cat err.tmp; rm -f err.tmp; exit 1; fi
+      rm -f err.tmp
+      echo "REJECT:$bad"
+    done
+  `, {});
+  assert.equal(ipv4Out.includes('value too great'), false);
+  assert.deepEqual(ipv4Out.trim().split(/\r?\n/), [
+    'V_OK', 'V_ZERO_OK',
+    'REJECT:192.168.08.1', 'REJECT:192.168.09.1', 'REJECT:192.168.010.1', 'REJECT:256.1.1.1'
+  ]);
+
+  // 2. firewall_manager.sh normaliza puertos con ceros iniciales y usa 10# en idx
+  const fwScript = fs.readFileSync(path.join(__dirname, 'modules', 'network', 'firewall_manager.sh'), 'utf8');
+  assert.match(fwScript, /10#\$idx/);
+  const fwOut = runBash(`
+    source ./modules/network/firewall_manager.sh
+    normalize_port_spec "080"
+    normalize_port_spec "080:0443"
+    rc=0; normalize_port_spec "022" >/dev/null || rc=$?
+    echo "RC22=$rc"
+  `).trim().split(/\r?\n/);
+  assert.deepEqual(fwOut, ['80', '80:443', 'RC22=2']);
+
+  // 3. backup_manager.sh & swap_manager.sh usan 10# y swap_manager verifica swapoff antes de borrar
+  const backupScript = fs.readFileSync(path.join(__dirname, 'modules', 'tools', 'backup_manager.sh'), 'utf8');
+  const swapScript = fs.readFileSync(path.join(__dirname, 'modules', 'system', 'swap_manager.sh'), 'utf8');
+  assert.match(backupScript, /10#\$sel_idx/);
+  assert.match(swapScript, /10#\$sw_val/);
+
+  const dir = fixture(t);
+  const mockSwap = path.join(dir, 'swapfile');
+  fs.writeFileSync(mockSwap, 'swap', 'utf8');
+  const swapGuardOut = runBash(`
+    source ./modules/system/swap_manager.sh
+    swapon() { echo "$SWAP_FILE"; }
+    swapoff() { return 1; }
+    pause() { :; }
+    eliminar_swap || true
+    [ -f "$SWAP_FILE" ] && echo "SWAPFILE_PRESERVED"
+  `, { JOIF_SWAP_FILE: mockSwap.replace(/\\/g, '/') });
+  assert.match(swapGuardOut, /SWAPFILE_PRESERVED/);
+
+  // 4. telegram_manager.sh valida TELEGRAM_ADMIN_ID numérico
+  const tgOut = runBash(`
+    source ./modules/tools/telegram_manager.sh
+    is_valid_telegram_admin_id "123456789" && echo "TG_POS"
+    is_valid_telegram_admin_id "-1001234567890" && echo "TG_NEG"
+    for bad in "abc" "123abc" "--123" ""; do
+      if is_valid_telegram_admin_id "$bad"; then exit 1; fi
+      echo "TG_BAD:$bad"
+    done
+  `).trim().split(/\r?\n/);
+  assert.deepEqual(tgOut, ['TG_POS', 'TG_NEG', 'TG_BAD:abc', 'TG_BAD:123abc', 'TG_BAD:--123', 'TG_BAD:']);
+
+  // 5. cleaner.sh trunca /var/log/joif-smartdns-failover.log con mktemp seguro
+  const smartLog = path.join(dir, 'smartdns.log');
+  fs.writeFileSync(smartLog, Array.from({ length: 260 }, (_, i) => `line-${i + 1}`).join('\n') + '\n', 'utf8');
+  runBash('source ./modules/system/cleaner.sh; trim_smartdns_log', { JOIF_SMARTDNS_FAILOVER_LOG: smartLog.replace(/\\/g, '/') });
+  const trimmedLines = fs.readFileSync(smartLog, 'utf8').trim().split('\n');
+  assert.equal(trimmedLines.length, 200);
+  assert.equal(trimmedLines[0], 'line-61');
+  assert.equal(trimmedLines[199], 'line-260');
+
+  // 6. autolink.sh MANAGED->STANDALONE (ejecución real en Git Bash + verificaciones)
+  const autoEnv = path.join(dir, 'autolink.env');
+  const autoDb = path.join(dir, 'autolink.sqlite');
+  const autoLog = path.join(dir, 'autolink.calls');
+  fs.writeFileSync(
+    autoEnv,
+    'PORT=3000\nAUSPEX_SYNC_URL=wss://sync.joif.net/ws/node\nAUSPEX_NODE_TOKEN=tok-123\nAUSPEX_SERVER_ID=br-01\n',
+    'utf8'
+  );
+  fs.writeFileSync(autoDb, 'sqlite', 'utf8');
+  runBash(`
+    source ./modules/tools/autolink.sh
+    ui_title() { :; }
+    ui_subline() { :; }
+    ui_line() { :; }
+    pause() { :; }
+    reopen_external_api_port() { echo "REOPEN:$1" >> "$AUTO_LOG"; }
+    systemctl() {
+      echo "SYSTEMCTL:$*" >> "$AUTO_LOG"
+      if [ "$1" = "list-unit-files" ]; then echo "joif-limitador.service disabled"; return 0; fi
+      return 0
+    }
+    sqlite3() {
+      local sql="\${@: -1}"
+      echo "SQLITE:$sql" >> "$AUTO_LOG"
+      if [[ "$sql" == SELECT* ]]; then
+        printf 'alice\\nubuntu\\nnobody\\nsysuser\\n'
+      fi
+    }
+    getent() {
+      case "$2" in
+        alice) echo "alice:x:1001:1001::/:/bin/false" ;;
+        ubuntu) echo "ubuntu:x:1000:1000::/home/ubuntu:/bin/bash" ;;
+        nobody) echo "nobody:x:65534:65534::/:/usr/sbin/nologin" ;;
+        sysuser) echo "sysuser:x:999:999::/:/usr/sbin/nologin" ;;
+      esac
+    }
+    usermod() { echo "USERMOD:$*" >> "$AUTO_LOG"; }
+    configurar_auspex_sync <<< "2"
+  `, {
+    JOIF_ENV: autoEnv.replace(/\\/g, '/'),
+    JOIF_DB: autoDb.replace(/\\/g, '/'),
+    AUTO_LOG: autoLog.replace(/\\/g, '/')
+  });
+  const autoCalls = fs.readFileSync(autoLog, 'utf8');
+  assert.ok(autoCalls.indexOf('SYSTEMCTL:stop joif') >= 0);
+  assert.ok(autoCalls.indexOf('SYSTEMCTL:stop joif') < autoCalls.indexOf('SQLITE:DELETE FROM admin_config'));
+  assert.ok(autoCalls.includes('USERMOD:-U -- alice'));
+  assert.equal(autoCalls.includes('ubuntu'), false);
+  assert.equal(autoCalls.includes('nobody'), false);
+  assert.equal(autoCalls.includes('sysuser'), false);
+  assert.ok(autoCalls.includes('SYSTEMCTL:enable joif-limitador'));
+  assert.ok(autoCalls.includes('SYSTEMCTL:start joif-limitador'));
+  assert.ok(autoCalls.includes('SYSTEMCTL:restart joif-proxy'));
+  assert.ok(autoCalls.includes('SYSTEMCTL:restart joif-telegram'));
+  assert.equal(fs.readFileSync(autoEnv, 'utf8').includes('AUSPEX_'), false);
+
+  const autolinkScript = fs.readFileSync(path.join(__dirname, 'modules', 'tools', 'autolink.sh'), 'utf8');
+  const opt2Block = autolinkScript.slice(autolinkScript.indexOf('        2)'), autolinkScript.indexOf('        *) return 0'));
+  assert.ok(opt2Block.indexOf('systemctl stop joif') > 0);
+  assert.ok(opt2Block.indexOf('systemctl stop joif') < opt2Block.indexOf('DELETE FROM admin_config'));
+  assert.match(opt2Block, /SELECT username FROM users WHERE status = 'active'/);
+  assert.match(opt2Block, /10#\$active_uid >= 1000 && 10#\$active_uid <= 65533/);
+  assert.match(opt2Block, /usermod -U -- "\$active_u"/);
+  assert.match(opt2Block, /systemctl enable joif-limitador/);
+  assert.match(opt2Block, /systemctl start joif-limitador/);
+
+  const tuningScript = fs.readFileSync(path.join(__dirname, 'modules', 'system', 'network_tuning.sh'), 'utf8');
+  for (const weak of ['aes128-cbc', 'aes192-cbc', 'aes256-cbc', 'hmac-md5', 'hmac-sha1', 'diffie-hellman-group14-sha1', 'diffie-hellman-group-exchange-sha1', 'ssh-rsa']) {
+    assert.equal(tuningScript.includes(weak), false, `network_tuning.sh no debe incluir algoritmo débil ${weak}`);
+  }
+  for (const strong of ['aes128-gcm@openssh.com', 'aes256-gcm@openssh.com', 'chacha20-poly1305@openssh.com', 'aes128-ctr', 'curve25519-sha256', 'ecdh-sha2-nistp256', 'hmac-sha2-256', 'ssh-ed25519']) {
+    assert.ok(tuningScript.includes(strong), `network_tuning.sh debe mantener algoritmo moderno ${strong}`);
+  }
+
+  const uninstallScript = fs.readFileSync(path.join(__dirname, 'modules', 'system', 'uninstall.sh'), 'utf8');
+  assert.ok(uninstallScript.indexOf('systemctl stop "$svc"') < uninstallScript.indexOf('BACKUP_DEST='));
+  assert.ok(uninstallScript.indexOf('systemctl stop "$svc"') < uninstallScript.indexOf('userdel -f'));
+  assert.match(uninstallScript, /ubuntu\|opc\|debian\|admin/);
+  assert.match(uninstallScript, /systemctl stop stunnel4/);
 });

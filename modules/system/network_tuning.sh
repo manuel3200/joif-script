@@ -126,10 +126,10 @@ filter_ssh_algos() {
     echo "$result"
 }
 
-CIPHERS_LIST=$(filter_ssh_algos cipher "aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr,aes128-cbc,aes192-cbc,aes256-cbc")
-KEX_LIST=$(filter_ssh_algos kex "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group-exchange-sha256,diffie-hellman-group14-sha256,diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1")
-MACS_LIST=$(filter_ssh_algos mac "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-256,hmac-sha2-512,hmac-sha1,hmac-md5")
-KEYS_LIST=$(filter_ssh_algos key "ssh-rsa,ecdsa-sha2-nistp256,ssh-ed25519")
+CIPHERS_LIST=$(filter_ssh_algos cipher "aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr")
+KEX_LIST=$(filter_ssh_algos kex "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group-exchange-sha256,diffie-hellman-group14-sha256")
+MACS_LIST=$(filter_ssh_algos mac "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-256,hmac-sha2-512")
+KEYS_LIST=$(filter_ssh_algos key "ssh-ed25519,ecdsa-sha2-nistp256")
 
 {
     cat << 'EOF'
@@ -166,6 +166,7 @@ EOF
 
 # Sincronizar 01-password-auth.conf (OpenSSH aplica precedencia first-match-wins)
 if [ -f "$SSH_AUTH_CONF" ] && [ -n "$SSH_AUTH_BACKUP" ] && [ -f "$SSH_AUTH_BACKUP" ]; then
+    [ -s "$SSH_AUTH_CONF" ] && [ -n "$(tail -c 1 "$SSH_AUTH_CONF" 2>/dev/null)" ] && printf '\n' >> "$SSH_AUTH_CONF"
     if grep -qE '^[[:space:]]*ClientAliveInterval[[:space:]]+' "$SSH_AUTH_CONF"; then
         sed -i -E 's/^[[:space:]]*ClientAliveInterval[[:space:]]+.*/ClientAliveInterval 20/' "$SSH_AUTH_CONF"
     else
