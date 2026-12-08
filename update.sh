@@ -222,6 +222,31 @@ EOF
         systemctl daemon-reload 2>/dev/null || true
     fi
 
+    # Migrar joif-telegram.service existente (NODE_ENV=production, NODE_OPTIONS, TimeoutStopSec=5, MemoryHigh=96M)
+    local JOIF_TG_SVC="/etc/systemd/system/joif-telegram.service"
+    if [ -f "$JOIF_TG_SVC" ] && grep -qE '^[[:space:]]*\[Service\][[:space:]]*$' "$JOIF_TG_SVC"; then
+        local TG_SVC_CHANGED=0
+        if ! grep -qE '^[[:space:]]*MemoryHigh=' "$JOIF_TG_SVC"; then
+            sed -i '/^[[:space:]]*\[Service\][[:space:]]*$/a MemoryHigh=96M' "$JOIF_TG_SVC"
+            TG_SVC_CHANGED=1
+        fi
+        if ! grep -qE '^[[:space:]]*TimeoutStopSec=' "$JOIF_TG_SVC"; then
+            sed -i '/^[[:space:]]*\[Service\][[:space:]]*$/a TimeoutStopSec=5' "$JOIF_TG_SVC"
+            TG_SVC_CHANGED=1
+        fi
+        if ! grep -qE '^[[:space:]]*Environment=.*NODE_OPTIONS=' "$JOIF_TG_SVC"; then
+            sed -i '/^[[:space:]]*\[Service\][[:space:]]*$/a Environment=NODE_OPTIONS=--max-old-space-size=96' "$JOIF_TG_SVC"
+            TG_SVC_CHANGED=1
+        fi
+        if ! grep -qE '^[[:space:]]*Environment=.*NODE_ENV=production([[:space:]"'\'']|$)' "$JOIF_TG_SVC"; then
+            sed -i '/^[[:space:]]*\[Service\][[:space:]]*$/a Environment=NODE_ENV=production' "$JOIF_TG_SVC"
+            TG_SVC_CHANGED=1
+        fi
+        if [ "$TG_SVC_CHANGED" = "1" ]; then
+            systemctl daemon-reload 2>/dev/null || true
+        fi
+    fi
+
     echo -e " \033[1;33m[*] Reiniciando servicios activos...\033[0m"
     systemctl is-active --quiet joif-proxy && systemctl restart joif-proxy 2>/dev/null || true
     systemctl is-active --quiet joif-limitador && systemctl restart joif-limitador 2>/dev/null || true

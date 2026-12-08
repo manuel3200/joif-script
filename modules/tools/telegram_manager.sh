@@ -1,6 +1,6 @@
 #!/bin/bash
 # =========================================================================
-# JOIF Cloud v2.0 — Gestor del Bot de Telegram [Modo Alfa]
+# JOIF Cloud v2.0 — Gestor del Bot de Telegram
 # =========================================================================
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
@@ -54,7 +54,7 @@ is_valid_telegram_admin_user_ids() {
 activar_bot() {
     local env_file="${JOIF_ENV:-$ENV_FILE}"
     local tg_svc="${JOIF_TG_SVC:-$TG_SVC}"
-    ui_title "ACTIVAR BOT DE TELEGRAM [MODO ALFA]"
+    ui_title "ACTIVAR BOT DE TELEGRAM"
     echo -e "  ${gray}1. Crea tu bot en @BotFather y copia el Token.${plain}"
     echo -e "  ${gray}2. Obtén tu ID numérico en @userinfobot.${plain}\n"
 
@@ -128,17 +128,21 @@ activar_bot() {
 
     cat << EOF > "$tg_svc"
 [Unit]
-Description=JOIF Cloud Telegram Admin Bot (Alpha)
+Description=JOIF Cloud Telegram Admin Bot
 After=network-online.target joif.service
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
+Environment=NODE_ENV=production
+Environment=NODE_OPTIONS=--max-old-space-size=96
 WorkingDirectory=/root/joif-core
 ExecStart=${node_bin} /root/joif-core/telegram-bot.js
 Restart=always
 RestartSec=5
+TimeoutStopSec=5
+MemoryHigh=96M
 
 [Install]
 WantedBy=multi-user.target
@@ -150,7 +154,7 @@ EOF
     sleep 2
 
     if systemctl is-active --quiet joif-telegram 2>/dev/null; then
-        echo -e "\n  ${green}✔ Bot de Telegram [Alfa] ACTIVO. Revisa tu chat de Telegram.${plain}"
+        echo -e "\n  ${green}✔ Bot de Telegram ACTIVO. Revisa tu chat de Telegram.${plain}"
         pause
         return 0
     else
@@ -187,8 +191,14 @@ show_telegram_status() {
 menu_telegram() {
     while true; do
         draw_header
-        echo -e "  ${yellow}BOT DE ADMINISTRACIÓN Y ALERTAS TELEGRAM [ALFA]${plain}"
+        echo -e "  ${yellow}BOT DE ADMINISTRACIÓN Y ALERTAS TELEGRAM${plain}"
         show_telegram_status
+        ui_subline
+        echo -e "  ${gray}Comandos:${plain} /status /online /usuario /por_vencer"
+        echo -e "            /demo /crear /renovar /bloquear /desbloquear"
+        echo -e "            /reset_trafico /purgar /backup"
+        echo -e "  ${gray}Seguridad:${plain} grupos con TELEGRAM_ADMIN_USER_ID, bloqueo"
+        echo -e "             de reenvíos/canales y confirmación en 2 pasos."
         ui_subline
         echo -e "  ${green}[1]${plain} Activar / Configurar Token y Admin ID"
         echo -e "  ${red}[2]${plain} Desactivar Bot de Telegram"

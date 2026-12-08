@@ -650,6 +650,7 @@ test('Git Bash: protocol_manager.sh & update.sh enforce TimeoutStopSec=5, HWM 10
     .replaceAll('/etc/systemd/system/joif-proxy.service', proxyPosix)
     .replaceAll('/etc/systemd/system/joif.service', toPosix(path.join(etcDir, 'joif.service')))
     .replaceAll('/etc/systemd/system/joif-api.service', toPosix(path.join(etcDir, 'joif-api.service')))
+    .replaceAll('/etc/systemd/system/joif-telegram.service', toPosix(path.join(etcDir, 'joif-telegram.service')))
     .replaceAll('/etc/ssh/sshd_config.d', toPosix(path.join(etcDir, 'sshd_config.d')))
     .replaceAll('/run/sshd', toPosix(path.join(dir, 'run_sshd')))
     .replaceAll('/etc/security/limits.d', toPosix(path.join(etcDir, 'limits.d')))
@@ -1194,6 +1195,7 @@ test('P1-04 & P2-04 (Git Bash): update.sh saves chmod 600 .patch and prints exac
     .replaceAll('/etc/systemd/system/joif-proxy.service', toPosix(path.join(etcDir, 'joif-proxy.service')))
     .replaceAll('/etc/systemd/system/joif.service', toPosix(path.join(etcDir, 'joif.service')))
     .replaceAll('/etc/systemd/system/joif-api.service', toPosix(path.join(etcDir, 'joif-api.service')))
+    .replaceAll('/etc/systemd/system/joif-telegram.service', toPosix(path.join(etcDir, 'joif-telegram.service')))
     .replaceAll('/etc/ssh/sshd_config.d', toPosix(path.join(etcDir, 'sshd_config.d')))
     .replaceAll('/run/sshd', toPosix(path.join(dir, 'run_sshd')))
     .replaceAll('/etc/security/limits.d', toPosix(path.join(etcDir, 'limits.d')))
@@ -1761,4 +1763,218 @@ test('P2-06 (Git Bash): network_tuning.sh captures sysctl --system output and wa
 
   const okOut = runTuning('exit 0');
   assert.match(okOut, /Módulo TCP BBR, búferes y colas FQ aplicados con éxito/);
+});
+
+test('Telegram ops (Git Bash): telegram_manager.sh hardens systemd unit & menu, update.sh idempotently migrates joif-telegram.service, 17/17 bash -n and 0 CRLF', t => {
+  const tgScript = fs.readFileSync(path.join(__dirname, 'modules', 'tools', 'telegram_manager.sh'), 'utf8');
+  const updateScript = fs.readFileSync(path.join(__dirname, 'update.sh'), 'utf8');
+
+  assert.equal(/\[MODO ALFA\]|\[ALFA\]|\(Alpha\)|\[Alfa\]/.test(tgScript), false, 'telegram_manager.sh no debe conservar etiquetas Alfa/Alpha');
+  assert.match(tgScript, /^Environment=NODE_ENV=production$/m);
+  assert.match(tgScript, /^Environment=NODE_OPTIONS=--max-old-space-size=96$/m);
+  assert.match(tgScript, /^TimeoutStopSec=5$/m);
+  assert.match(tgScript, /^MemoryHigh=96M$/m);
+
+  const expectedCommands = [
+    '/status', '/online', '/usuario', '/por_vencer',
+    '/demo', '/crear', '/renovar', '/bloquear',
+    '/desbloquear', '/reset_trafico', '/purgar', '/backup'
+  ];
+  for (const cmd of expectedCommands) {
+    assert.ok(tgScript.includes(cmd), `telegram_manager.sh debe listar ${cmd}`);
+  }
+
+  const toPosix = p => p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`);
+
+  // 1. Ejecución real en Git Bash de activar_bot() y menu_telegram()
+  {
+    const dir = fixture(t);
+    const envFile = path.join(dir, '.env');
+    const svcFile = path.join(dir, 'joif-telegram.service');
+
+    const out = runBash(`
+      source ./modules/tools/telegram_manager.sh
+      draw_header() { :; }
+      ui_title() { :; }
+      pause() { :; }
+      sleep() { :; }
+      systemctl() { return 0; }
+      activar_bot <<< $'123:TESTTOKEN\\n987654321\\n\\n'
+      echo "===MENU==="
+      menu_telegram <<< $'0\\n'
+    `, {
+      JOIF_ENV: toPosix(envFile),
+      JOIF_TG_SVC: toPosix(svcFile)
+    });
+
+    const svcRaw = fs.readFileSync(svcFile, 'utf8');
+    assert.match(svcRaw, /^Description=JOIF Cloud Telegram Admin Bot$/m);
+    assert.match(svcRaw, /^Environment=NODE_ENV=production$/m);
+    assert.match(svcRaw, /^Environment=NODE_OPTIONS=--max-old-space-size=96$/m);
+    assert.match(svcRaw, /^TimeoutStopSec=5$/m);
+    assert.match(svcRaw, /^MemoryHigh=96M$/m);
+    assert.equal(svcRaw.includes('\r'), false, 'joif-telegram.service generado debe usar LF puro');
+
+    const plainMenu = out.slice(out.indexOf('===MENU===')).replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+    assert.match(plainMenu, /BOT DE ADMINISTRACIÓN Y ALERTAS TELEGRAM/);
+    assert.equal(/ALFA/i.test(plainMenu), false);
+    for (const cmd of expectedCommands) {
+      assert.ok(plainMenu.includes(cmd), `menu_telegram debe mostrar ${cmd}`);
+    }
+    assert.match(plainMenu, /TELEGRAM_ADMIN_USER_ID/);
+    assert.match(plainMenu, /2 pasos/);
+  }
+
+  // 2. Migración idempotente de joif-telegram.service en update.sh (Git Bash)
+  {
+    const dir = fixture(t);
+    const bareDir = path.join(dir, 'origin.git');
+    const seedDir = path.join(dir, 'seed');
+    const repoDir = path.join(dir, 'joif-core');
+    const etcDir = path.join(dir, 'etc');
+    const binDir = path.join(dir, 'bin');
+    const callsLog = path.join(dir, 'calls.log');
+    fs.mkdirSync(seedDir, { recursive: true });
+    fs.mkdirSync(etcDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(path.join(dir, 'ulbin'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'ubin'), { recursive: true });
+
+    runBash(`
+      set -e
+      git init --bare -b main "$BARE_DIR" >/dev/null 2>&1 || { git init --bare "$BARE_DIR" && git -C "$BARE_DIR" symbolic-ref HEAD refs/heads/main; }
+      git clone "$BARE_DIR" "$SEED_DIR" >/dev/null 2>&1
+      cd "$SEED_DIR"
+      git checkout -B main >/dev/null 2>&1
+      git config user.email "test@joif.local"
+      git config user.name "Test"
+      mkdir -p core modules/system modules/network node_modules/ws
+      printf '#!/bin/bash\\n' > menu.sh
+      printf '#!/bin/bash\\n' > limitador.sh
+      printf '#!/bin/bash\\n' > core/utils.sh
+      printf '#!/bin/bash\\n' > modules/system/network_tuning.sh
+      printf '#!/bin/bash\\n' > modules/system/swap_manager.sh
+      printf '#!/bin/bash\\n' > modules/network/smartdns_client.sh
+      printf '#!/bin/bash\\n' > modules/network/firewall_manager.sh
+      printf '{"lockfileVersion":3}\\n' > package-lock.json
+      git add -A
+      git commit -m "initial" >/dev/null 2>&1
+      git push -u origin main >/dev/null 2>&1
+      git clone -b main "$BARE_DIR" "$REPO_DIR" >/dev/null 2>&1
+      mkdir -p "$REPO_DIR/node_modules/ws"
+    `, {
+      BARE_DIR: toPosix(bareDir),
+      SEED_DIR: toPosix(seedDir),
+      REPO_DIR: toPosix(repoDir)
+    });
+
+    const tgSvc = path.join(etcDir, 'joif-telegram.service');
+    const meminfoFile = path.join(dir, 'meminfo');
+    fs.writeFileSync(meminfoFile, 'MemTotal:        2048000 kB\n', 'utf8');
+
+    const patchedUpdate = updateScript
+      .replaceAll('/root/joif-core', toPosix(repoDir))
+      .replaceAll('/etc/systemd/system/joif-proxy.service', toPosix(path.join(etcDir, 'joif-proxy.service')))
+      .replaceAll('/etc/systemd/system/joif.service', toPosix(path.join(etcDir, 'joif.service')))
+      .replaceAll('/etc/systemd/system/joif-api.service', toPosix(path.join(etcDir, 'joif-api.service')))
+      .replaceAll('/etc/systemd/system/joif-telegram.service', toPosix(tgSvc))
+      .replaceAll('/etc/ssh/sshd_config.d', toPosix(path.join(etcDir, 'sshd_config.d')))
+      .replaceAll('/run/sshd', toPosix(path.join(dir, 'run_sshd')))
+      .replaceAll('/etc/security/limits.d', toPosix(path.join(etcDir, 'limits.d')))
+      .replaceAll('/etc/sysctl.d/99-vpn-tuning.conf', toPosix(path.join(etcDir, '99-vpn-tuning.conf')))
+      .replaceAll('/proc/meminfo', toPosix(meminfoFile))
+      .replaceAll('/usr/local/bin/', `${toPosix(path.join(dir, 'ulbin'))}/`)
+      .replaceAll('/usr/bin/', `${toPosix(path.join(dir, 'ubin'))}/`)
+      .replaceAll('/bin/menu', toPosix(path.join(dir, 'bin_menu')))
+      .replaceAll('/root/.bashrc', toPosix(path.join(dir, 'bashrc')));
+
+    const updateCopy = path.join(repoDir, 'update.sh');
+    fs.writeFileSync(updateCopy, patchedUpdate, 'utf8');
+
+    const writeStub = (name, body) => fs.writeFileSync(path.join(binDir, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+    writeStub('clear', 'exit 0');
+    writeStub('sshd', 'exit 0');
+    writeStub('getent', 'exit 0');
+    writeStub('groupadd', 'exit 0');
+    writeStub('npm', 'exit 0');
+    writeStub('systemctl', `
+      echo "SYSTEMCTL:$*" >> "${toPosix(callsLog)}"
+      if [ "$1" = "is-active" ] && [ "$3" = "joif-telegram" ]; then exit 0; fi
+      if [ "$1" = "is-active" ]; then exit 1; fi
+      exit 0
+    `);
+
+    const runPatchedUpdate = () => execFileSync(
+      resolveBashBin(),
+      ['-c', 'export PATH="$1:$PATH"; "$2"', '_', toPosix(binDir), toPosix(updateCopy)],
+      { cwd: dir, env: { ...process.env }, encoding: 'utf8' }
+    );
+
+    // Caso A: unit legado sin NODE_ENV ni TimeoutStopSec
+    fs.writeFileSync(
+      tgSvc,
+      '[Unit]\nDescription=JOIF Cloud Telegram Admin Bot (Alpha)\n\n[Service]\nType=simple\nUser=root\nExecStart=/usr/bin/node /root/joif-core/telegram-bot.js\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n',
+      'utf8'
+    );
+    fs.writeFileSync(callsLog, '', 'utf8');
+    runPatchedUpdate();
+
+    const migrated = fs.readFileSync(tgSvc, 'utf8');
+    assert.match(migrated, /^\[Service\][\s\S]*^Environment=NODE_ENV=production$/m);
+    assert.match(migrated, /^\[Service\][\s\S]*^Environment=NODE_OPTIONS=--max-old-space-size=96$/m);
+    assert.match(migrated, /^\[Service\][\s\S]*^TimeoutStopSec=5$/m);
+    assert.match(migrated, /^\[Service\][\s\S]*^MemoryHigh=96M$/m);
+
+    const callsA = fs.readFileSync(callsLog, 'utf8');
+    const reloadIdx = callsA.indexOf('SYSTEMCTL:daemon-reload');
+    const restartIdx = callsA.indexOf('SYSTEMCTL:restart joif-telegram');
+    assert.ok(reloadIdx >= 0 && restartIdx > reloadIdx, 'systemctl daemon-reload debe ejecutarse antes de reiniciar joif-telegram');
+
+    // Caso B: segunda pasada idempotente -> sin duplicados ni daemon-reload redundante
+    fs.writeFileSync(callsLog, '', 'utf8');
+    runPatchedUpdate();
+
+    const secondPass = fs.readFileSync(tgSvc, 'utf8');
+    assert.equal((secondPass.match(/^Environment=NODE_ENV=production$/gm) || []).length, 1);
+    assert.equal((secondPass.match(/^Environment=NODE_OPTIONS=--max-old-space-size=96$/gm) || []).length, 1);
+    assert.equal((secondPass.match(/^TimeoutStopSec=5$/gm) || []).length, 1);
+    assert.equal((secondPass.match(/^MemoryHigh=96M$/gm) || []).length, 1);
+    const callsB = fs.readFileSync(callsLog, 'utf8');
+    assert.equal(callsB.includes('SYSTEMCTL:daemon-reload'), false);
+    assert.ok(callsB.includes('SYSTEMCTL:restart joif-telegram'));
+
+    // Caso C: unit parcial con NODE_ENV=production existente, pero sin TimeoutStopSec=
+    fs.writeFileSync(
+      tgSvc,
+      '[Unit]\nDescription=Bot\n\n[Service]\nEnvironment=NODE_ENV=production\nType=simple\nExecStart=/usr/bin/node /root/joif-core/telegram-bot.js\n',
+      'utf8'
+    );
+    fs.writeFileSync(callsLog, '', 'utf8');
+    runPatchedUpdate();
+
+    const partialMigrated = fs.readFileSync(tgSvc, 'utf8');
+    assert.equal((partialMigrated.match(/^Environment=NODE_ENV=production$/gm) || []).length, 1);
+    assert.match(partialMigrated, /^TimeoutStopSec=5$/m);
+    const callsC = fs.readFileSync(callsLog, 'utf8');
+    assert.ok(callsC.indexOf('SYSTEMCTL:daemon-reload') >= 0);
+    assert.ok(callsC.indexOf('SYSTEMCTL:daemon-reload') < callsC.indexOf('SYSTEMCTL:restart joif-telegram'));
+  }
+
+  // 3. Sintaxis bash -n en los 17 scripts + 0 bytes CRLF (\r) en todos los archivos modificados
+  const bashBin = resolveBashBin();
+  for (const rel of ALL_17_SHELL_SCRIPTS) {
+    execFileSync(bashBin, ['-n', rel], { cwd: __dirname, encoding: 'utf8' });
+  }
+  const modifiedFiles = [
+    'modules/tools/telegram_manager.sh',
+    'update.sh',
+    'security.test.js',
+    'README.md',
+    'API_DOCUMENTATION.md',
+    'JOIF_AGENT_INTEGRATION_SPEC.md'
+  ];
+  for (const rel of modifiedFiles) {
+    const rawBuf = fs.readFileSync(path.join(__dirname, rel));
+    assert.equal(rawBuf.includes(13), false, `${rel} contiene bytes CR (\\r)`);
+  }
 });

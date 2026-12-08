@@ -30,6 +30,7 @@ Esta documentación detalla cómo conectar cualquier **backend propio, panel adm
    - [Ejemplo en Python (Requests)](#-ejemplo-en-python-requests)
    - [Ejemplo en cURL (Bash)](#-ejemplo-en-curl-bash)
 7. [Códigos de Respuesta HTTP](#-códigos-de-respuesta-http)
+8. [Bot de Administración de Telegram (`joif-telegram`)](#-bot-de-administración-de-telegram-joif-telegram)
 
 ---
 
@@ -72,7 +73,7 @@ NODE_API_SECRET=<TU_API_KEY>
 # HighWaterMark de sockets TCP en joif-proxy (4096..1048576, default 32768)
 PROXY_HIGH_WATER_MARK=32768
 
-# Bot de Telegram [Modo Alfa] (TELEGRAM_ADMIN_USER_ID obligatorio si TELEGRAM_ADMIN_ID es grupo negativo)
+# Bot de Telegram (TELEGRAM_ADMIN_USER_ID obligatorio si TELEGRAM_ADMIN_ID es grupo negativo)
 # TELEGRAM_BOT_TOKEN=
 # TELEGRAM_ADMIN_ID=
 # TELEGRAM_ADMIN_USER_ID=
@@ -758,6 +759,42 @@ curl http://<IP_VPS>:3000/check/usuario_terminal
 | **`413 Payload Too Large`** | Cuerpo excedido | El body excede el límite de `100kb`. |
 | **`429 Too Many Requests`** | Rate Limit excedido | Demasiados intentos en `/api/auth/login` o `/check*` (incluye cabecera `Retry-After`). |
 | **`500 Server Error`** | Error interno | Error interno controlado (`{ "error": "Error interno del servidor.", "code": "ERR-XXXXXX" }`, sin filtrar *stack traces*). |
+
+---
+
+## 🤖 Bot de Administración de Telegram (`joif-telegram`)
+
+Además de los clientes externos que consumen la API REST, **JOIF Cloud** incluye el servicio systemd `joif-telegram.service` (`telegram-bot.js`), que consume internamente la API local (`http://127.0.0.1:<PORT>` con `x-api-key`).
+
+### Configuración en `/root/joif-core/.env` y Hardening `systemd`
+* `TELEGRAM_BOT_TOKEN`: Token del bot emitido por `@BotFather`.
+* `TELEGRAM_ADMIN_ID`: ID numérico del chat autorizado (positivo para chat privado; negativo para grupo/supergrupo).
+* `TELEGRAM_ADMIN_USER_ID`: **Obligatorio en grupos/supergrupos (`TELEGRAM_ADMIN_ID < 0`) o chats no privados**. Acepta un ID numérico positivo o una lista separada por comas (`123456789,987654321`).
+* **Unit `joif-telegram.service`:** Configurada con `Environment=NODE_ENV=production`, `Environment=NODE_OPTIONS=--max-old-space-size=96`, `MemoryHigh=96M` y `TimeoutStopSec=5` (en combinación con `AbortController` en `stop()` para abortar `getUpdates` al reiniciar y evitar `409 Conflict`).
+
+### Seguridad *Fail-Closed* y Confirmación en 2 Pasos
+* **Bloqueo anti-suplantación y reenvíos:** Tanto los mensajes como los `callback_query` de botones inline rechazan explícitamente mensajes enviados como canal/grupo anónimo (`sender_chat`), mensajes reenviados (`forward_origin`, `forward_date`, `forward_from`, `forward_from_chat`), envíos mediante bots inline (`via_bot`) y cuentas `is_bot: true`.
+* **Protección de secretos y rate-limit:** Sanitiza `TELEGRAM_BOT_TOKEN`, patrones `bot<ID>:<TOKEN>` y `API_KEY` en todos los logs de error; aplica límite de `15` comandos/60s por usuario (y cooldown de `30s` en acciones sensibles), auditoría `[TG-BOT][AUDIT]` y soporte de hilos (`message_thread_id`) en grupos forum.
+* **Confirmación en 2 pasos (`InlineKeyboard`):** Acciones críticas (`/purgar`, `/bloquear` y acciones rápidas sobre cuentas en `/usuario`) exigen pulsar `✅ Confirmar` / `❌ Cancelar`. El token inline tiene TTL de `60s`, es de un solo uso y solo acepta la pulsación del `from.id` que originó el comando.
+
+### Comandos del Bot y Modo `STANDALONE` vs `MANAGED`
+| Comando | Alcance | `STANDALONE` | `MANAGED` | Descripción |
+| :--- | :--- | :---: | :---: | :--- |
+| `/start`, `/help` | Lectura | ✅ | ✅ | Lista comandos y muestra el modo actual del nodo. |
+| `/status` | Lectura | ✅ | ✅ | RAM, CPU/Load, usuarios, sesiones online, tráfico y servicios. |
+| `/online` | Lectura | ✅ | ✅ | Lista hasta 30 cuentas conectadas (`active_connections > 0`). |
+| `/usuario <user\|hwid>` (`/info`) | Lectura | ✅ | ✅ *(sin botones)* | Consulta estado, vigencia, conexiones y cuota por `username`, `hwid` o `alias`; en `STANDALONE` incluye botones rápidos (`+30d`, `Reset tráfico`, `Bloquear`/`Reactivar`). |
+| `/por_vencer [horas]` | Lectura | ✅ | ✅ | Lista cuentas activas que expiran en las próximas `N` horas (`1..720`, default `48`). |
+| `/demo [alias]` | Mutación | ✅ | 🔒 `Bloqueado` | Crea demo rápida de `6` horas (`2` conexiones). |
+| `/crear <user> <dias> [conex] [gb]` | Mutación | ✅ | 🔒 `Bloqueado` | Crea cuenta SSH con clave aleatoria protegida con `<tg-spoiler>`. |
+| `/renovar <user> <dias>` | Mutación | ✅ | 🔒 `Bloqueado` | Suma días de vigencia a una cuenta. |
+| `/bloquear <user>` | Mutación (2 pasos) | ✅ | 🔒 `Bloqueado` | Revoca y desconecta al usuario previa confirmación inline. |
+| `/desbloquear <user>` | Mutación | ✅ | 🔒 `Bloqueado` | Reactiva cuenta vigente dentro de cuota. |
+| `/reset_trafico <user>` | Mutación | ✅ | 🔒 `Bloqueado` | Reinicia `bytes_used` a `0` (`PATCH` con `reset_traffic: true`). |
+| `/purgar` | Mutación (2 pasos) | ✅ | 🔒 `Bloqueado` | Elimina cuentas demo vencidas previa confirmación inline. |
+| `/backup` | Respaldo (cooldown 30s) | ✅ | 🔒 `Bloqueado` | Snapshot atómico `sqlite3 .backup` enviado como documento al chat/hilo autorizado. |
+
+> 🔒 **En modo `MANAGED`:** tanto los comandos mutadores como los callbacks inline mutadores responden bloqueo redirigiendo a `@joif_auspex_ops_bot` o `panel.joif.net`, mientras los comandos de lectura y las alertas automáticas (**RAM ≥ 90%**, **SmartDNS failover/recuperación**, **caída/recuperación de `joif.service` vía `/health` tras 3 ciclos** y **disco `/` ≥ 90%**) siguen activos.
 
 ---
 **JOIF Cloud © 2026 - Documentación de Integración Central**

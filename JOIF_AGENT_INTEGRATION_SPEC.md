@@ -280,7 +280,7 @@ Devuelve un array con los `username` activos y vigentes.
 
 ## 5. Bot de Telegram y `TELEGRAM_ADMIN_USER_ID`
 
-El bot administrativo `telegram-bot.js` (`joif-telegram.service`) lee sus credenciales desde `/root/joif-core/.env`:
+El bot administrativo `telegram-bot.js` (`joif-telegram.service`) lee sus credenciales desde `/root/joif-core/.env` y opera endurecido bajo `systemd` (`Environment=NODE_ENV=production`, `Environment=NODE_OPTIONS=--max-old-space-size=96`, `MemoryHigh=96M`, `TimeoutStopSec=5` y `stop()` con `AbortController` para cortar `getUpdates` en `SIGINT`/`SIGTERM` sin provocar `409 Conflict`):
 
 | Variable | Descripción | Ejemplo |
 | :--- | :--- | :--- |
@@ -288,8 +288,33 @@ El bot administrativo `telegram-bot.js` (`joif-telegram.service`) lee sus creden
 | `TELEGRAM_ADMIN_ID` | ID numérico del chat autorizado (positivo = chat privado, negativo = grupo/supergrupo) | `-1001234567890` o `123456789` |
 | `TELEGRAM_ADMIN_USER_ID` | **Obligatorio cuando `TELEGRAM_ADMIN_ID` es negativo (grupo o supergrupo)** o el chat no es privado. Acepta un ID numérico positivo o lista separada por comas (`^[0-9]+(,[0-9]+)*$`). | `123456789` o `123456789,987654321` |
 
-* **Autorización *fail-closed*:** `isAuthorizedTelegramMessage` rechaza mensajes sin `msg.from.id` o provenientes de bots (`is_bot: true`), exige coincidencia exacta con `TELEGRAM_ADMIN_ID` y, en chats grupales/no privados, **exige que `TELEGRAM_ADMIN_USER_ID` contenga al remitente** (si falta la variable, ningún miembro del grupo puede ejecutar comandos).
-* **Modo `MANAGED`:** Los comandos locales `/demo`, `/renovar`, `/bloquear`, `/desbloquear` y `/purgar` responden bloqueo informativo redirigiendo a `@joif_auspex_ops_bot` o `panel.joif.net`, mientras `/status`, `/help` y las alertas automáticas (RAM ≥ 90% y failover SmartDNS) permanecen operativos.
+### Reglas de Seguridad y Confirmación en 2 Pasos
+* **Autorización *fail-closed* (`isAuthorizedTelegramMessage` e `isAuthorizedTelegramCallback`):**
+  * Rechaza mensajes o `callback_query` sin `from.id`, provenientes de bots (`is_bot: true`), mensajes publicados como canal/grupo anónimo (`sender_chat`), mensajes reenviados (`forward_origin`, `forward_date`, `forward_from`, `forward_from_chat`) y envíos vía bots inline (`via_bot`).
+  * Exige coincidencia exacta con `TELEGRAM_ADMIN_ID` y, en chats grupales/no privados, **exige que `TELEGRAM_ADMIN_USER_ID` contenga al remitente** (si falta la variable, ningún miembro del grupo puede ejecutar comandos ni confirmar botones).
+* **Privacidad, rate-limit y auditoría:** `redactSecrets()` enmascara `TELEGRAM_BOT_TOKEN`, patrones `bot<ID>:<TOKEN>` y `API_KEY` en cualquier `console.error`; aplica rate-limit por `from.id` (`15` comandos/60s), cooldown de `30s` en acciones sensibles (`/backup`, `/crear`, `/purgar`), registra `[TG-BOT][AUDIT] admin=<id> cmd=<cmd>` sin exponer secretos y responde en el hilo correspondiente (`message_thread_id`) en grupos tipo forum.
+* **Confirmación en 2 pasos (`InlineKeyboard` + `callback_query`):**
+  * `/purgar`, `/bloquear <usuario>` y los botones rápidos sobre cuentas desde `/usuario` solicitan confirmación con botones `✅ Confirmar` / `❌ Cancelar`.
+  * Cada acción pendiente usa un token aleatorio de un solo uso con TTL de `60s`, ligado estrictamente a `{ adminUserId, chatId, action, target }`. Si otro usuario pulsa el botón o el token ya fue consumido/expiró, se rechaza de forma *fail-closed*.
+
+### Catálogo de Comandos y Comportamiento `STANDALONE` vs `MANAGED`
+* **Consultas de solo lectura (disponibles en `STANDALONE` y `MANAGED`):**
+  * `/start`, `/help`: Ayuda de comandos y estado del modo operativo.
+  * `/status`: RAM, carga CPU, conteo de usuarios, sesiones online, tráfico acumulado y estado de servicios `systemd`/kernel.
+  * `/online`: Filtra `active_connections > 0` desde `GET /api/users` y lista hasta 30 sesiones activas (`alias || username`, `active_connections/max_connections`, `gb_used`).
+  * `/usuario <user|hwid>` (alias `/info`): Busca por `username`, `hwid` o `alias` (case-insensitive); muestra estado (`ACTIVO`, `BLOQUEADO`, `CUOTA AGOTADA`, `VENCIDO`), expiración/días restantes, conexiones y tráfico (`gb_used` / `limit_data`). En `STANDALONE` añade botones rápidos inline (`+30d`, `Reset tráfico`, `Bloquear`/`Reactivar` vía confirmación en 2 pasos).
+  * `/por_vencer [horas]`: Lista cuentas activas que expiran dentro de las próximas `N` horas (`1..720`, por defecto `48`).
+* **Comandos de mutación y respaldo (habilitados en `STANDALONE`; bloqueados en `MANAGED`):**
+  * `/demo [alias]`: Crea demo de `6` horas (`2` conexiones).
+  * `/crear <usuario> <dias> [conex=1] [gb=0]`: Valida parámetros, genera contraseña aleatoria segura y la envía oculta con `<tg-spoiler>...</tg-spoiler>`.
+  * `/renovar <usuario> <dias>`: Suma días a una cuenta vía `PATCH`.
+  * `/bloquear <usuario>`: Revoca y desconecta tras confirmación en 2 pasos.
+  * `/desbloquear <usuario>`: Reactiva cuenta vigente dentro de cuota.
+  * `/reset_trafico <usuario>`: Reinicia consumo (`reset_traffic: true`) vía `PATCH`.
+  * `/purgar`: Purga cuentas demo vencidas tras confirmación en 2 pasos.
+  * `/backup`: Ejecuta `sqlite3 .backup` de forma segura (sin shell) en directorio temporal privado, envía el snapshot vía `sendDocument` al chat/hilo autorizado y limpia el temporal (cooldown `30s`).
+* **Modo `MANAGED`:** Todos los comandos mutadores (`/demo`, `/crear`, `/renovar`, `/bloquear`, `/desbloquear`, `/reset_trafico`, `/purgar`, `/backup`) y los callbacks mutadores responden bloqueo informativo redirigiendo a `@joif_auspex_ops_bot` o `panel.joif.net`.
+* **Alertas automáticas (activas en `STANDALONE` y `MANAGED`):** RAM `>= 90%`, transiciones SmartDNS (`FAILOVER` / `ACTIVE`), caída y recuperación de la API local (`joif.service` vía `GET /health` tras 3 ciclos fallidos) y disco raíz `/` `>= 90%`.
 
 ---
 

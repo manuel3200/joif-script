@@ -85,15 +85,39 @@ Consulta las guías detalladas de endpoints, payloads, cuotas y ejemplos backend
 
 ## 🤖 Bot de Administración de Telegram (`joif-telegram`)
 
-El servicio `joif-telegram` (`telegram-bot.js`, configurable desde `menu` → Herramientas → Bot de Telegram) se configura en `/root/joif-core/.env`:
+El servicio `joif-telegram` (`telegram-bot.js`, configurable desde `menu` → Herramientas → Bot de Telegram y endurecido en `systemd` con `Environment=NODE_ENV=production`, `NODE_OPTIONS=--max-old-space-size=96`, `MemoryHigh=96M`, `TimeoutStopSec=5` y apagado limpio con `AbortController` para evitar `409 Conflict`) se configura en `/root/joif-core/.env`:
 
 * `TELEGRAM_BOT_TOKEN`: Token del bot obtenido en `@BotFather`.
 * `TELEGRAM_ADMIN_ID`: ID numérico del chat autorizado:
   * **Positivo** para chat privado directo con el administrador (ej. `123456789`).
   * **Negativo** para grupo o supergrupo (ej. `-1001234567890`).
 * `TELEGRAM_ADMIN_USER_ID`: **Obligatorio cuando `TELEGRAM_ADMIN_ID` es un ID negativo de grupo/supergrupo** (o en cualquier chat no privado). Acepta un ID numérico positivo de usuario de Telegram o varios separados por comas (`123456789` o `123456789,987654321`).
-  * El bot aplica validación *fail-closed*: rechaza mensajes de otros bots (`is_bot: true`) y, en grupos, bloquea cualquier comando si falta `TELEGRAM_ADMIN_USER_ID` o si el `msg.from.id` del remitente no está en la lista autorizada.
-* En modo `MANAGED`, los comandos locales de gestión de cuentas (`/demo`, `/renovar`, `/bloquear`, `/desbloquear`, `/purgar`) se deshabilitan localmente y deben ejecutarse desde `@joif_auspex_ops_bot` o `panel.joif.net`, manteniendo activos `/status`, `/help` y las alertas automáticas (RAM ≥ 90% y failover de SmartDNS).
+
+### Seguridad y Confirmación en 2 Pasos
+* **Validación *fail-closed* de mensajes y botones:** verifica chat exacto (`TELEGRAM_ADMIN_ID`) y usuario remitente (`TELEGRAM_ADMIN_USER_ID` obligatorio en grupos/no privados), y rechaza bots (`is_bot: true`), mensajes publicados como canal/grupo anónimo (`sender_chat`), reenvíos (`forward_origin`, `forward_date`, `forward_from`, `forward_from_chat`) y envíos mediante bots inline (`via_bot`).
+* **Privacidad, auditoría y rate-limit:** enmascara `TELEGRAM_BOT_TOKEN` y `API_KEY` en logs de error, aplica límite de `15` comandos/60s por usuario (más cooldown de `30s` en operaciones sensibles), registra trazas `[TG-BOT][AUDIT]` sin exponer contraseñas y responde en el hilo correspondiente (`message_thread_id`) en grupos tipo forum.
+* **Confirmación en 2 pasos (Inline Keyboard):** acciones destructivas o críticas (`/purgar`, `/bloquear` y botones rápidos de `/usuario`) generan botones `✅ Confirmar` / `❌ Cancelar` con un token de un solo uso (TTL `60s`) vinculado exclusivamente al `from.id` que inició la orden.
+
+### Comandos Disponibles
+* **Consultas de solo lectura (activas en `STANDALONE` y `MANAGED`):**
+  * `/start`, `/help`: Muestra la ayuda de comandos y el modo operativo del nodo.
+  * `/status`: RAM, carga CPU, cuentas activas/totales, sesiones online, tráfico total y estado de servicios.
+  * `/online`: Lista hasta 30 cuentas con sesiones SSH activas en tiempo real (`active_connections/max_connections`, tráfico).
+  * `/usuario <user|hwid>` (alias `/info`): Busca por `username`, `hwid` o `alias`; muestra estado, expiración, conexiones, consumo/cuota y botones rápidos inline en `STANDALONE` (`+30d`, `Reset tráfico`, `Bloquear`/`Reactivar` con confirmación 2 pasos).
+  * `/por_vencer [horas]`: Lista cuentas activas próximas a expirar en las próximas `N` horas (por defecto `48`, rango `1..720`).
+* **Gestión de cuentas y respaldo (solo `STANDALONE`; bloqueados en `MANAGED`):**
+  * `/demo [alias]`: Crea una cuenta demo rápida de `6` horas (`2` conexiones).
+  * `/crear <usuario> <dias> [conex=1] [gb=0]`: Crea cuenta SSH con contraseña aleatoria segura oculta bajo `<tg-spoiler>...</tg-spoiler>`.
+  * `/renovar <usuario> <dias>`: Suma días de vigencia a una cuenta.
+  * `/bloquear <usuario>`: Suspende y desconecta la cuenta tras confirmación en 2 pasos.
+  * `/desbloquear <usuario>`: Reactiva una cuenta suspendida vigente y dentro de cuota.
+  * `/reset_trafico <usuario>`: Reinicia a `0` el tráfico consumido de una cuenta.
+  * `/purgar`: Elimina cuentas demo vencidas tras confirmación en 2 pasos.
+  * `/backup`: Crea un snapshot atómico de `/root/joif-core/database.sqlite` (`sqlite3 .backup`) en un directorio temporal privado y lo envía como documento al chat/hilo autorizado (cooldown `30s`).
+
+### Alertas Automáticas y Modo `STANDALONE` vs `MANAGED`
+* **Alertas automáticas activas en ambos modos:** RAM alta (`>= 90%`), transiciones de **SmartDNS** (`FAILOVER` / `ACTIVE`), caída y recuperación de la **API local (`joif.service`)** vía `/health` (tras 3 ciclos fallidos) y uso de **disco raíz (`/`) `>= 90%`**.
+* **Comportamiento en modo `MANAGED`:** Todos los comandos mutadores (`/demo`, `/crear`, `/renovar`, `/bloquear`, `/desbloquear`, `/reset_trafico`, `/purgar`, `/backup`) y los callbacks inline mutadores se bloquean localmente redirigiendo a `@joif_auspex_ops_bot` o `panel.joif.net`, mientras las consultas de solo lectura (`/status`, `/online`, `/usuario`, `/por_vencer`, `/help`) y las alertas automáticas siguen operativas.
 
 ---
 

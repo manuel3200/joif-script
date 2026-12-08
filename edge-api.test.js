@@ -970,3 +970,759 @@ test('P1-07, P2-02, P2-03: /health single-flight, NOCASE duplicate check, quota-
   assert.equal(indexHtml.includes('\r'), false);
 });
 
+test('TG-01: telegram-bot rejects sender_chat, forwards and via_bot in messages/callbacks and redacts secrets in all error logs', async () => {
+  const bot = require('./telegram-bot');
+  assert.equal(typeof bot.isAuthorizedTelegramCallback, 'function');
+  assert.equal(typeof bot.redactSecrets, 'function');
+  assert.equal(typeof bot.createTelegramBot, 'function');
+
+  const validMsg = {
+    text: '/status',
+    chat: { id: -100999888, type: 'supergroup' },
+    from: { id: 555666, is_bot: false }
+  };
+  assert.equal(bot.isAuthorizedTelegramMessage(validMsg, '-100999888', '555666'), true);
+  assert.equal(bot.isAuthorizedTelegramMessage({ ...validMsg, sender_chat: { id: -100999888, type: 'channel' } }, '-100999888', '555666'), false);
+  assert.equal(bot.isAuthorizedTelegramMessage({ ...validMsg, forward_origin: { type: 'user' } }, '-100999888', '555666'), false);
+  assert.equal(bot.isAuthorizedTelegramMessage({ ...validMsg, forward_date: 1700000000 }, '-100999888', '555666'), false);
+  assert.equal(bot.isAuthorizedTelegramMessage({ ...validMsg, forward_from: { id: 555666 } }, '-100999888', '555666'), false);
+  assert.equal(bot.isAuthorizedTelegramMessage({ ...validMsg, forward_from_chat: { id: -100111 } }, '-100999888', '555666'), false);
+  assert.equal(bot.isAuthorizedTelegramMessage({ ...validMsg, via_bot: { id: 42, is_bot: true } }, '-100999888', '555666'), false);
+
+  const validCq = {
+    id: 'cq-1',
+    from: { id: 555666, is_bot: false },
+    message: { message_id: 10, chat: { id: -100999888, type: 'supergroup' }, from: { id: 999, is_bot: true } },
+    data: 'act:ok:0123456789abcdef'
+  };
+  assert.equal(bot.isAuthorizedTelegramCallback(validCq, '-100999888', '555666'), true);
+  assert.equal(bot.isAuthorizedTelegramCallback({ ...validCq, from: { id: 777888, is_bot: false } }, '-100999888', '555666'), false);
+  assert.equal(bot.isAuthorizedTelegramCallback({ ...validCq, from: { id: 555666, is_bot: true } }, '-100999888', '555666'), false);
+  assert.equal(bot.isAuthorizedTelegramCallback({ ...validCq, message: undefined }, '-100999888', '555666'), false);
+  assert.equal(bot.isAuthorizedTelegramCallback({ ...validCq, message: { ...validCq.message, sender_chat: { id: -100999888 } } }, '-100999888', '555666'), false);
+  assert.equal(bot.isAuthorizedTelegramCallback({ ...validCq, message: { ...validCq.message, forward_origin: { type: 'channel' } } }, '-100999888', '555666'), false);
+
+  const secretToken = '987654321:AAFakeSecretBotToken_XYZ';
+  const secretApiKey = 'super-secret-api-key-999';
+  const redacted = bot.redactSecrets(
+    `Error calling https://api.telegram.org/bot${secretToken}/getUpdates with token=${secretToken} and key=${secretApiKey}`,
+    secretToken,
+    secretApiKey
+  );
+  assert.equal(redacted.includes(secretToken), false);
+  assert.equal(redacted.includes(secretApiKey), false);
+  assert.ok(redacted.includes('bot<REDACTED>'));
+
+  // Verificar sanitización en console.error/logger.error de tgCall, sendMsg, checkAlerts y pollLoop
+  const errorLogs = [];
+  let failMode = 'tg';
+  const mockBot = bot.createTelegramBot({
+    botToken: secretToken,
+    adminId: '111222',
+    apiKey: secretApiKey,
+    logger: {
+      log() {},
+      error(...args) { errorLogs.push(args.map(String).join(' ')); }
+    },
+    fetch: async (url) => {
+      if (String(url).includes('api.telegram.org')) {
+        if (failMode === 'tg_loop') {
+          mockBot.stop();
+          throw new Error(`request to https://api.telegram.org/bot${secretToken}/getUpdates failed`);
+        }
+        throw new Error(`fetch failed for https://api.telegram.org/bot${secretToken}/sendMessage`);
+      }
+      throw new Error(`localApi failed with key ${secretApiKey} and bot${secretToken}`);
+    }
+  });
+
+  await assert.rejects(() => mockBot.tgCall('getUpdates', {}));
+  await mockBot.sendMsg('hola');
+  await mockBot.checkAlerts();
+  failMode = 'tg_loop';
+  await mockBot.pollLoop();
+
+  assert.ok(errorLogs.length >= 3);
+  for (const line of errorLogs) {
+    assert.equal(line.includes(secretToken), false, 'BOT_TOKEN jamás debe aparecer en logs');
+    assert.equal(line.includes(secretApiKey), false, 'API_KEY jamás debe aparecer en logs');
+    assert.ok(line.includes('bot<REDACTED>') || line.includes('<REDACTED>'));
+  }
+});
+
+test('TG-02: /online, /usuario, /por_vencer, /crear (<tg-spoiler>), /reset_trafico, /backup, forum thread_id, rate-limit and audit', async (t) => {
+  const bot = require('./telegram-bot');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'joif-tg02-'));
+  const fakeDb = path.join(tmpRoot, 'database.sqlite');
+  fs.writeFileSync(fakeDb, 'SQLITE_DUMMY_SOURCE', 'utf8');
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  let nowMs = 1_700_000_000_000;
+  const tgCalls = [];
+  const apiCalls = [];
+  const auditLogs = [];
+  const execCalls = [];
+  const createdTempDirs = [];
+
+  const sampleUsers = [
+    {
+      id: 1,
+      username: 'alice_vip',
+      alias: 'Alice <VIP>',
+      hwid: 'HWID-ALICE-01',
+      status: 'active',
+      expiration_date: new Date(nowMs + 12 * 3600 * 1000).toISOString(),
+      max_connections: 2,
+      active_connections: 2,
+      bytes_used: 512 * 1024 * 1024,
+      data_limit_bytes: 2 * 1024 * 1024 * 1024,
+      gb_used: '512.00 MB',
+      limit_data: '2.00 GB'
+    },
+    {
+      id: 2,
+      username: 'bob_quota',
+      alias: 'Bob Quota',
+      hwid: 'HWID-BOB-02',
+      status: 'quota_exhausted',
+      expiration_date: new Date(nowMs + 10 * 86400000).toISOString(),
+      max_connections: 1,
+      active_connections: 0,
+      bytes_used: 3 * 1024 * 1024 * 1024,
+      data_limit_bytes: 2 * 1024 * 1024 * 1024,
+      gb_used: '3.00 GB',
+      limit_data: '2.00 GB'
+    },
+    {
+      id: 3,
+      username: 'carla_rev',
+      alias: 'Carla Bloq',
+      hwid: null,
+      status: 'revoked',
+      expiration_date: new Date(nowMs + 5 * 86400000).toISOString(),
+      max_connections: 1,
+      active_connections: 0,
+      bytes_used: 0,
+      data_limit_bytes: 0,
+      gb_used: '0.00 MB',
+      limit_data: 'Ilimitado'
+    },
+    {
+      id: 4,
+      username: 'dan_exp',
+      alias: 'Dan Vencido',
+      hwid: null,
+      status: 'active',
+      expiration_date: new Date(nowMs - 3600 * 1000).toISOString(),
+      max_connections: 1,
+      active_connections: 0,
+      bytes_used: 0,
+      data_limit_bytes: 0,
+      gb_used: '0.00 MB',
+      limit_data: 'Ilimitado'
+    }
+  ];
+
+  const instance = bot.createTelegramBot({
+    botToken: '111:TOKEN_TG02',
+    adminId: '-100777666',
+    adminUserIds: '555666',
+    apiKey: 'api-key-tg02',
+    operatingMode: 'STANDALONE',
+    dbPath: fakeDb,
+    now: () => nowMs,
+    logger: {
+      log(msg) { auditLogs.push(String(msg)); },
+      error() {}
+    },
+    execFile(file, args, opts, cb) {
+      execCalls.push({ file, args, opts });
+      const backupArg = args[1] || '';
+      const match = backupArg.match(/^\.backup '(.+)'$/);
+      if (match) {
+        const destPath = match[1].replace(/''/g, "'");
+        createdTempDirs.push(path.dirname(destPath));
+        fs.writeFileSync(destPath, 'BACKUP_BYTES_OK', 'utf8');
+      }
+      cb(null, '', '');
+    },
+    fetch: async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes('api.telegram.org')) {
+        const method = u.split('/').pop();
+        if (method === 'sendDocument') {
+          const docFile = opts.body.get('document');
+          const bytes = docFile ? Buffer.from(await docFile.arrayBuffer()).toString('utf8') : '';
+          tgCalls.push({
+            method,
+            chat_id: opts.body.get('chat_id'),
+            message_thread_id: opts.body.get('message_thread_id'),
+            filename: docFile?.name,
+            bytes
+          });
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 99 } }), { status: 200 });
+        }
+        const payload = JSON.parse(opts.body);
+        tgCalls.push({ method, payload });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: tgCalls.length } }), { status: 200 });
+      }
+      const route = u.replace('http://127.0.0.1:3000', '');
+      const body = opts.body ? JSON.parse(opts.body) : undefined;
+      apiCalls.push({ method: opts.method, route, body });
+      if (opts.method === 'GET' && route === '/api/users') {
+        return new Response(JSON.stringify(sampleUsers), { status: 200 });
+      }
+      if (opts.method === 'POST' && route === '/api/users') {
+        return new Response(JSON.stringify({ message: 'Usuario creado con éxito', username: body.username }), { status: 201 });
+      }
+      if (opts.method === 'PATCH' && route.startsWith('/api/users/')) {
+        return new Response(JSON.stringify({ message: 'Cuenta actualizada', user: { username: 'alice_vip' } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }
+  });
+
+  const metaThread = { fromId: 555666, chatId: -100777666, threadId: 42 };
+
+  // /online (en hilo forum 42 + HTML escaped)
+  await instance.handleCommand('/online', metaThread);
+  const onlineMsg = tgCalls.at(-1).payload;
+  assert.equal(onlineMsg.message_thread_id, 42);
+  assert.ok(onlineMsg.text.includes('Alice &lt;VIP&gt;'));
+  assert.ok(onlineMsg.text.includes('2/2'));
+  assert.ok(onlineMsg.text.includes('512.00 MB'));
+  assert.equal(onlineMsg.text.includes('bob_quota'), false);
+
+  // /usuario por HWID case-insensitive y alias /info para estados varios
+  await instance.handleCommand('/usuario hwid-alice-01', metaThread);
+  const userAlice = tgCalls.at(-1).payload;
+  assert.ok(userAlice.text.includes('ACTIVO'));
+  assert.ok(userAlice.text.includes('2.00 GB'));
+  assert.equal(userAlice.reply_markup.inline_keyboard[0][0].callback_data, 'qa:r30:alice_vip');
+  assert.equal(userAlice.reply_markup.inline_keyboard[1][0].callback_data, 'qa:blk:alice_vip');
+
+  await instance.handleCommand('/info bob quota', metaThread);
+  assert.ok(tgCalls.at(-1).payload.text.includes('CUOTA AGOTADA'));
+  await instance.handleCommand('/usuario carla_rev', metaThread);
+  const userCarla = tgCalls.at(-1).payload;
+  assert.ok(userCarla.text.includes('BLOQUEADO'));
+  assert.equal(userCarla.reply_markup.inline_keyboard[1][0].callback_data, 'qa:ulk:carla_rev');
+  await instance.handleCommand('/usuario dan_exp', metaThread);
+  assert.ok(tgCalls.at(-1).payload.text.includes('VENCIDO'));
+
+  // /por_vencer
+  await instance.handleCommand('/por_vencer 24', metaThread);
+  const expMsg = tgCalls.at(-1).payload;
+  assert.ok(expMsg.text.includes('Alice &lt;VIP&gt;'));
+  assert.equal(expMsg.text.includes('Bob Quota'), false);
+  assert.equal(expMsg.text.includes('Dan Vencido'), false);
+
+  // /crear con <tg-spoiler> y sin ':' en password ni en logs de auditoría
+  await instance.handleCommand('/crear newvip 30 3 15', metaThread);
+  const createApi = apiCalls.find((c) => c.method === 'POST' && c.route === '/api/users');
+  assert.ok(createApi);
+  assert.equal(createApi.body.username, 'newvip');
+  assert.equal(createApi.body.max_connections, 3);
+  assert.equal(createApi.body.data_limit_gb, 15);
+  assert.equal(createApi.body.password.includes(':'), false);
+  const createMsg = tgCalls.at(-1).payload;
+  assert.ok(createMsg.text.includes(`<tg-spoiler>${bot.escapeHtml(createApi.body.password)}</tg-spoiler>`));
+  assert.ok(auditLogs.some((l) => l === '[TG-BOT][AUDIT] admin=555666 cmd=/crear'));
+  assert.equal(auditLogs.some((l) => l.includes(createApi.body.password)), false);
+
+  // Cooldown 30s en /crear
+  await instance.handleCommand('/crear newvip2 30', metaThread);
+  assert.ok(tgCalls.at(-1).payload.text.includes('Espera'));
+
+  // /reset_trafico
+  await instance.handleCommand('/reset_trafico alice_vip', metaThread);
+  const resetCall = apiCalls.find((c) => c.method === 'PATCH' && c.route === '/api/users/alice_vip');
+  assert.deepEqual(resetCall.body, { reset_traffic: true });
+  assert.ok(tgCalls.at(-1).payload.text.includes('0.00 MB'));
+
+  // /backup atómico WAL-safe + FormData + cleanup de tempdir + cooldown 30s
+  await instance.handleCommand('/backup', metaThread);
+  assert.equal(execCalls.length, 1);
+  assert.equal(execCalls[0].file, 'sqlite3');
+  assert.equal(execCalls[0].opts.shell, false);
+  assert.equal(execCalls[0].args[0], fakeDb);
+  assert.match(execCalls[0].args[1], /^\.backup '.+\.sqlite'$/);
+  const docCall = tgCalls.at(-1);
+  assert.equal(docCall.method, 'sendDocument');
+  assert.equal(docCall.chat_id, '-100777666');
+  assert.equal(docCall.message_thread_id, '42');
+  assert.equal(docCall.bytes, 'BACKUP_BYTES_OK');
+  assert.equal(fs.existsSync(createdTempDirs[0]), false, 'Directorio temporal de backup debe eliminarse en finally');
+
+  await instance.handleCommand('/backup', metaThread);
+  assert.ok(tgCalls.at(-1).payload.text.includes('Espera'));
+
+  // Fallo en execFile durante /backup también limpia el directorio temporal en finally
+  let failTempDir = null;
+  const failBackupBot = bot.createTelegramBot({
+    botToken: '111:TOKEN_TG02_FAIL',
+    adminId: '111222',
+    dbPath: fakeDb,
+    logger: { log() {}, error() {} },
+    execFile(_file, args, _opts, cb) {
+      const m = (args[1] || '').match(/^\.backup '(.+)'$/);
+      if (m) failTempDir = path.dirname(m[1].replace(/''/g, "'"));
+      cb(new Error('sqlite3 disk full'));
+    },
+    fetch: async (_url, opts = {}) => {
+      tgCalls.push({ method: 'sendMessage', payload: JSON.parse(opts.body) });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+    }
+  });
+  await failBackupBot.handleCommand('/backup');
+  assert.ok(failTempDir);
+  assert.equal(fs.existsSync(failTempDir), false);
+  assert.ok(tgCalls.at(-1).payload.text.includes('No se pudo generar el respaldo'));
+
+  // Rate-limit por from.id (máx 15 comandos / 60s)
+  for (let i = 0; i < 6; i++) {
+    await instance.handleCommand('/help', { fromId: 555666, chatId: -100777666 });
+  }
+  assert.ok(tgCalls.at(-1).payload.text.includes('Demasiados comandos'));
+  // Otro admin tiene su propio bucket
+  await instance.handleCommand('/help', { fromId: 999888, chatId: -100777666 });
+  assert.ok(tgCalls.at(-1).payload.text.includes('Comandos disponibles'));
+});
+
+test('TG-03: 2-step confirmation for /purgar, /bloquear and /usuario quick actions enforces owner, single-use, TTL and cancel', async () => {
+  const bot = require('./telegram-bot');
+  let nowMs = 1_700_000_000_000;
+  const tgCalls = [];
+  const apiCalls = [];
+
+  const instance = bot.createTelegramBot({
+    botToken: '111:TOKEN_TG03',
+    adminId: '-100111222',
+    adminUserIds: '101,202',
+    operatingMode: 'STANDALONE',
+    now: () => nowMs,
+    logger: { log() {}, error() {} },
+    fetch: async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes('api.telegram.org')) {
+        const method = u.split('/').pop();
+        const payload = JSON.parse(opts.body);
+        tgCalls.push({ method, payload });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 500 + tgCalls.length } }), { status: 200 });
+      }
+      const route = u.replace('http://127.0.0.1:3000', '');
+      apiCalls.push({ method: opts.method, route, body: opts.body ? JSON.parse(opts.body) : undefined });
+      return new Response(JSON.stringify({ message: 'Purga completada: 2 cuentas Demo eliminadas.' }), { status: 200 });
+    }
+  });
+
+  // 1. /purgar genera botones y rechaza clic de otro from.id sin consumir el token
+  await instance.handleCommand('/purgar', { fromId: 101, chatId: -100111222, threadId: 7 });
+  const purgePrompt = tgCalls.findLast((c) => c.method === 'sendMessage').payload;
+  const okCb = purgePrompt.reply_markup.inline_keyboard[0][0].callback_data;
+  const noCb = purgePrompt.reply_markup.inline_keyboard[0][1].callback_data;
+  assert.match(okCb, /^act:ok:[0-9a-f]{16}$/);
+  assert.match(noCb, /^act:no:[0-9a-f]{16}$/);
+
+  const wrongAdminRes = await instance.handleCallbackQuery({
+    id: 'cq-wrong',
+    from: { id: 202, is_bot: false },
+    message: { message_id: 501, chat: { id: -100111222, type: 'supergroup' }, message_thread_id: 7 },
+    data: okCb
+  });
+  assert.equal(wrongAdminRes.status, 'forbidden_user');
+  assert.equal(apiCalls.length, 0);
+  assert.equal(instance.getPendingCount(), 1);
+
+  // El creador (101) confirma -> ejecuta purge-demos y borra el token (un solo uso)
+  const rightAdminRes = await instance.handleCallbackQuery({
+    id: 'cq-right',
+    from: { id: 101, is_bot: false },
+    message: { message_id: 501, chat: { id: -100111222, type: 'supergroup' }, message_thread_id: 7 },
+    data: okCb
+  });
+  assert.equal(rightAdminRes.status, 'executed');
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].route, '/api/users/purge-demos');
+  assert.equal(instance.getPendingCount(), 0);
+
+  // Reintento del mismo token -> rechazado
+  const replayRes = await instance.handleCallbackQuery({
+    id: 'cq-replay',
+    from: { id: 101, is_bot: false },
+    message: { message_id: 501, chat: { id: -100111222, type: 'supergroup' } },
+    data: okCb
+  });
+  assert.equal(replayRes.status, 'missing');
+  assert.equal(apiCalls.length, 1);
+
+  // 2. /bloquear y expiración TTL (60s)
+  await instance.handleCommand('/bloquear alice_vip', { fromId: 101, chatId: -100111222 });
+  const blkPrompt = tgCalls.findLast((c) => c.method === 'sendMessage').payload;
+  const blkOkCb = blkPrompt.reply_markup.inline_keyboard[0][0].callback_data;
+  nowMs += 61 * 1000;
+  const expiredRes = await instance.handleCallbackQuery({
+    id: 'cq-exp',
+    from: { id: 101, is_bot: false },
+    message: { message_id: 505, chat: { id: -100111222, type: 'supergroup' } },
+    data: blkOkCb
+  });
+  assert.equal(expiredRes.status, 'expired');
+  assert.equal(apiCalls.length, 1);
+
+  // 3. /bloquear confirmado por creador + botón rápido desde /usuario + cancelar
+  await instance.handleCommand('/bloquear alice_vip', { fromId: 202, chatId: -100111222 });
+  const blkOk2 = tgCalls.findLast((c) => c.method === 'sendMessage').payload.reply_markup.inline_keyboard[0][0].callback_data;
+  const blkExec = await instance.handleCallbackQuery({
+    id: 'cq-blk-ok',
+    from: { id: 202, is_bot: false },
+    message: { message_id: 509, chat: { id: -100111222, type: 'supergroup' } },
+    data: blkOk2
+  });
+  assert.equal(blkExec.status, 'executed');
+  assert.equal(apiCalls.at(-1).route, '/api/users/alice_vip/revoke');
+
+  // Botón rápido qa:r30:alice_vip abre confirmación de 2 pasos y cancelar no llama API
+  const qaPromptRes = await instance.handleCallbackQuery({
+    id: 'cq-qa',
+    from: { id: 202, is_bot: false },
+    message: { message_id: 512, chat: { id: -100111222, type: 'supergroup' } },
+    data: 'qa:r30:alice_vip'
+  });
+  assert.equal(qaPromptRes.status, 'prompted');
+  const cancelCb = tgCalls.findLast((c) => c.method === 'sendMessage').payload.reply_markup.inline_keyboard[0][1].callback_data;
+  const prevApiCount = apiCalls.length;
+  const cancelRes = await instance.handleCallbackQuery({
+    id: 'cq-cancel',
+    from: { id: 202, is_bot: false },
+    message: { message_id: 514, chat: { id: -100111222, type: 'supergroup' } },
+    data: cancelCb
+  });
+  assert.equal(cancelRes.status, 'cancelled');
+  assert.equal(apiCalls.length, prevApiCount);
+
+  // Tope máximo 100 entradas pendientes
+  for (let i = 0; i < 120; i++) {
+    await instance.handleCommand(`/bloquear u_${i}`, { fromId: 202, chatId: -100111222 });
+  }
+  assert.ok(instance.getPendingCount() <= 100);
+});
+
+test('TG-04: MANAGED mode blocks mutating commands (/crear, /reset_trafico, /backup, etc.) and callbacks while keeping read-only queries operational', async () => {
+  const bot = require('./telegram-bot');
+  const tgCalls = [];
+  const apiCalls = [];
+
+  const instance = bot.createTelegramBot({
+    botToken: '111:TOKEN_TG04',
+    adminId: '111222',
+    operatingMode: 'MANAGED',
+    rateLimitMax: 50,
+    logger: { log() {}, error() {} },
+    fetch: async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes('api.telegram.org')) {
+        tgCalls.push({ method: u.split('/').pop(), payload: JSON.parse(opts.body) });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      }
+      const route = u.replace('http://127.0.0.1:3000', '');
+      apiCalls.push({ method: opts.method, route });
+      if (route === '/api/users') {
+        return new Response(JSON.stringify([
+          { username: 'm_user', alias: 'Managed U', status: 'active', expiration_date: '2099-01-01T00:00:00Z', active_connections: 1, max_connections: 2, gb_used: '10.00 MB', limit_data: 'Ilimitado' }
+        ]), { status: 200 });
+      }
+      if (route === '/api/system/status') {
+        return new Response(JSON.stringify({ hostname: 'vps-m', ram_percent: 25, ram_used_mb: 250, ram_total_mb: 1000, load_avg: [0.1], active_users: 1, total_users: 1, online_connections: 1, total_gb_used: '10.00 MB', services: {} }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+  });
+
+  for (const cmd of ['/demo', '/crear u1 30', '/renovar u1 30', '/bloquear u1', '/desbloquear u1', '/purgar', '/reset_trafico u1', '/backup']) {
+    await instance.handleCommand(cmd);
+    assert.ok(tgCalls.at(-1).payload.text.includes('MANAGED'));
+  }
+  assert.equal(apiCalls.length, 0);
+
+  // Callbacks mutadores bloqueados en MANAGED
+  const cbQa = await instance.handleCallbackQuery({
+    id: 'cq-m1',
+    from: { id: 111222, is_bot: false },
+    message: { message_id: 1, chat: { id: 111222, type: 'private' } },
+    data: 'qa:r30:m_user'
+  });
+  assert.equal(cbQa.status, 'blocked_managed');
+  const cbAct = await instance.handleCallbackQuery({
+    id: 'cq-m2',
+    from: { id: 111222, is_bot: false },
+    message: { message_id: 1, chat: { id: 111222, type: 'private' } },
+    data: 'act:ok:0123456789abcdef'
+  });
+  assert.equal(cbAct.status, 'blocked_managed');
+  assert.equal(apiCalls.length, 0);
+
+  // Consultas de solo lectura siguen operativas (/status, /online, /usuario sin botones, /por_vencer, /help)
+  await instance.handleCommand('/status');
+  await instance.handleCommand('/online');
+  await instance.handleCommand('/usuario m_user');
+  assert.equal(tgCalls.at(-1).payload.reply_markup, undefined);
+  await instance.handleCommand('/por_vencer 48');
+  await instance.handleCommand('/help');
+  assert.ok(apiCalls.some((c) => c.route === '/api/system/status'));
+  assert.ok(apiCalls.some((c) => c.route === '/api/users'));
+});
+
+test('TG-05: checkAlerts fires joif.service down after 3 failed /health cycles, recovery, and disk >= 90% with 30m cooldown', async (t) => {
+  const bot = require('./telegram-bot');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'joif-tg05-'));
+  const smartStateFile = path.join(dir, 'smartdns-state');
+  fs.writeFileSync(smartStateFile, 'ACTIVE', 'utf8');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let nowMs = 1_700_000_000_000;
+  let healthOk = false;
+  let diskAvail = 20; // 80% used
+  let ramPercent = 50;
+  const sentMessages = [];
+
+  const instance = bot.createTelegramBot({
+    botToken: '111:TOKEN_TG05',
+    adminId: '111222',
+    smartDnsStatePath: smartStateFile,
+    now: () => nowMs,
+    fs: {
+      ...fs,
+      statfsSync: () => ({ blocks: 100, bfree: diskAvail, bavail: diskAvail })
+    },
+    logger: { log() {}, error() {} },
+    fetch: async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes('api.telegram.org')) {
+        const payload = JSON.parse(opts.body);
+        sentMessages.push(payload.text);
+        return new Response(JSON.stringify({ ok: true, result: { message_id: sentMessages.length } }), { status: 200 });
+      }
+      if (u.endsWith('/health')) {
+        if (!healthOk) return new Response(JSON.stringify({ status: 'down' }), { status: 503 });
+        return new Response(JSON.stringify({ status: 'ok' }), { status: 200 });
+      }
+      if (u.endsWith('/api/system/status')) {
+        return new Response(JSON.stringify({ hostname: 'vps-a', ram_percent: ramPercent, ram_used_mb: 900, ram_total_mb: 1000 }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    }
+  });
+
+  // 2 fallos seguidos no alertan aún; al 3er fallo dispara alerta de caída
+  await instance.checkAlerts();
+  await instance.checkAlerts();
+  assert.equal(sentMessages.some((m) => m.includes('Caída de API Local')), false);
+  await instance.checkAlerts();
+  assert.equal(sentMessages.filter((m) => m.includes('Caída de API Local')).length, 1);
+
+  // Un 4º fallo no duplica alerta
+  await instance.checkAlerts();
+  assert.equal(sentMessages.filter((m) => m.includes('Caída de API Local')).length, 1);
+
+  // Recuperación de /health dispara alerta de recuperación
+  healthOk = true;
+  await instance.checkAlerts();
+  assert.equal(sentMessages.filter((m) => m.includes('API Local Recuperada')).length, 1);
+
+  // Disco >= 90% dispara alerta con cooldown de 30m
+  diskAvail = 8; // 92% usado
+  await instance.checkAlerts();
+  assert.equal(sentMessages.filter((m) => m.includes('Alerta Disco Alto')).length, 1);
+  nowMs += 10 * 60 * 1000;
+  await instance.checkAlerts();
+  assert.equal(sentMessages.filter((m) => m.includes('Alerta Disco Alto')).length, 1);
+  nowMs += 21 * 60 * 1000;
+  await instance.checkAlerts();
+  assert.equal(sentMessages.filter((m) => m.includes('Alerta Disco Alto')).length, 2);
+
+  // RAM >= 90% y SmartDNS failover/recuperación conservados
+  ramPercent = 94;
+  fs.writeFileSync(smartStateFile, 'FAILOVER', 'utf8');
+  await instance.checkAlerts();
+  assert.ok(sentMessages.some((m) => m.includes('Alerta RAM Alta')));
+  assert.ok(sentMessages.some((m) => m.includes('Smart DNS en FAILOVER')));
+
+  fs.writeFileSync(smartStateFile, 'ACTIVE', 'utf8');
+  await instance.checkAlerts();
+  assert.ok(sentMessages.some((m) => m.includes('Smart DNS Recuperado')));
+});
+
+test('TG-06: pollLoop requests allowed_updates=[message,callback_query] and stop() aborts in-flight getUpdates cleanly', async () => {
+  const bot = require('./telegram-bot');
+  const getUpdatesPayloads = [];
+  const handledMessages = [];
+  const errorLogs = [];
+  let pollCount = 0;
+  const handledCallbacks = [];
+  let inFlightSignal = null;
+  let notifyInFlight;
+  const inFlightReady = new Promise((resolve) => { notifyInFlight = resolve; });
+
+  const instance = bot.createTelegramBot({
+    botToken: '111:TOKEN_TG06',
+    adminId: '111222',
+    logger: { log() {}, error(...args) { errorLogs.push(args.join(' ')); } },
+    fetch: async (url, opts = {}) => {
+      const u = String(url);
+      if (u.endsWith('/getUpdates')) {
+        const body = JSON.parse(opts.body);
+        getUpdatesPayloads.push(body);
+        pollCount++;
+        if (pollCount === 1) {
+          return new Response(JSON.stringify({
+            ok: true,
+            result: [
+              { update_id: 1, message: { text: '/help', chat: { id: 111222, type: 'private' }, from: { id: 111222, is_bot: false }, sender_chat: { id: 111222 } } },
+              { update_id: 2, message: { text: '/help', chat: { id: 111222, type: 'private' }, from: { id: 111222, is_bot: false } } },
+              { update_id: 3, callback_query: { id: 'cq-bad', from: { id: 999999, is_bot: false }, message: { message_id: 1, chat: { id: 111222, type: 'private' } }, data: 'qa:r30:alice' } },
+              { update_id: 4, callback_query: { id: 'cq-good', from: { id: 111222, is_bot: false }, message: { message_id: 2, chat: { id: 111222, type: 'private' } }, data: 'qa:r30:alice' } }
+            ]
+          }), { status: 200 });
+        }
+        inFlightSignal = opts.signal;
+        notifyInFlight();
+        return new Promise((_resolve, reject) => {
+          opts.signal.addEventListener('abort', () => {
+            const err = new Error('The operation was aborted');
+            err.name = 'AbortError';
+            reject(err);
+          }, { once: true });
+        });
+      }
+      if (u.endsWith('/answerCallbackQuery')) {
+        handledCallbacks.push(JSON.parse(opts.body));
+        return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+      }
+      if (u.endsWith('/sendMessage')) {
+        handledMessages.push(JSON.parse(opts.body).text);
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    }
+  });
+
+  const loopPromise = instance.pollLoop();
+  await inFlightReady;
+  assert.deepEqual(getUpdatesPayloads[0].allowed_updates, ['message', 'callback_query']);
+  assert.equal(handledMessages.length, 2);
+  assert.equal(handledCallbacks.length, 1);
+  assert.equal(handledCallbacks[0].callback_query_id, 'cq-good');
+  assert.equal(inFlightSignal.aborted, false);
+
+  await instance.stop();
+  await loopPromise;
+  assert.equal(inFlightSignal.aborted, true);
+  assert.equal(errorLogs.length, 0);
+});
+
+test('TG-07: telegram-bot integrates end-to-end with an isolated real server.js API instance', async (t) => {
+  const bot = require('./telegram-bot');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'joif-tg07-'));
+  for (const f of ['server.js', 'db.js', 'backend-security.js', 'account-reconciler.js', 'joif.js']) {
+    fs.copyFileSync(path.join(__dirname, f), path.join(dir, f));
+  }
+  fs.mkdirSync(path.join(dir, 'public'));
+
+  const port = await new Promise((resolve) => {
+    const s = net.createServer().listen(0, '127.0.0.1', () => {
+      const p = s.address().port;
+      s.close(() => resolve(p));
+    });
+  });
+  const apiKey = 'tg07-local-api-key-32-chars-minimum';
+  const child = spawn(process.execPath, [path.join(dir, 'server.js')], {
+    env: {
+      ...process.env,
+      NODE_PATH: [path.join(__dirname, 'node_modules'), process.env.NODE_PATH].filter(Boolean).join(path.delimiter),
+      PORT: String(port),
+      API_KEY: apiKey,
+      SESSION_SECRET: 'tg07-session-secret-'.repeat(3)
+    },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  const stopped = new Promise((resolve) => child.once('exit', resolve));
+  t.after(async () => {
+    child.kill();
+    await stopped;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  let logs = '';
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error('Backend aislado TG-07 no arrancó.')), 10000);
+    child.stdout.on('data', (chunk) => {
+      logs += chunk;
+      if (logs.includes('ejecutándose')) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    child.stderr.on('data', () => {});
+    child.once('exit', () => {
+      clearTimeout(timer);
+      reject(Error('Backend aislado TG-07 terminó antes de arrancar.'));
+    });
+  });
+
+  const tgCalls = [];
+  const realFetch = globalThis.fetch;
+  const instance = bot.createTelegramBot({
+    botToken: '111:TOKEN_TG07',
+    adminId: '111222',
+    apiPort: port,
+    apiKey,
+    operatingMode: 'STANDALONE',
+    logger: { log() {}, error() {} },
+    fetch: async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes('api.telegram.org')) {
+        const method = u.split('/').pop();
+        tgCalls.push({ method, payload: JSON.parse(opts.body) });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: tgCalls.length } }), { status: 200 });
+      }
+      return realFetch(url, opts);
+    }
+  });
+
+  await instance.handleCommand('/crear real_tg_01 10 2 5');
+  const createdMsg = tgCalls.at(-1).payload.text;
+  assert.ok(createdMsg.includes('Cuenta VIP Creada'));
+  assert.ok(createdMsg.includes('<tg-spoiler>'));
+
+  await instance.handleCommand('/usuario real_tg_01');
+  const userMsg = tgCalls.at(-1).payload.text;
+  assert.ok(userMsg.includes('ACTIVO'));
+  assert.ok(userMsg.includes('5.00 GB'));
+
+  await instance.handleCommand('/reset_trafico real_tg_01');
+  assert.ok(tgCalls.at(-1).payload.text.includes('0.00 MB'));
+
+  await instance.handleCommand('/bloquear real_tg_01');
+  const blkCb = tgCalls.at(-1).payload.reply_markup.inline_keyboard[0][0].callback_data;
+  await instance.handleCallbackQuery({
+    id: 'cq-real-blk',
+    from: { id: 111222, is_bot: false },
+    message: { message_id: 10, chat: { id: 111222, type: 'private' } },
+    data: blkCb
+  });
+  assert.ok(tgCalls.at(-1).payload.text.includes('bloqueada'));
+
+  await instance.handleCommand('/usuario real_tg_01');
+  assert.ok(tgCalls.at(-1).payload.text.includes('BLOQUEADO'));
+
+  await instance.handleCommand('/desbloquear real_tg_01');
+  assert.ok(tgCalls.at(-1).payload.text.includes('reactivada'));
+
+  await instance.handleCommand('/status');
+  assert.ok(tgCalls.at(-1).payload.text.includes('1</b> activos'));
+
+  await instance.checkAlerts();
+});
+
+
