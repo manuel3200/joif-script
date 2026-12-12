@@ -257,6 +257,171 @@ gestionar_ws_proxy() {
     done
 }
 
+find_badvpn_bin() {
+    local cand
+    for cand in "${JOIF_BADVPN_DEST:-/usr/local/bin/badvpn-udpgw}" /usr/local/bin/badvpn-udpgw /usr/bin/badvpn-udpgw "$(command -v badvpn-udpgw 2>/dev/null || true)"; do
+        [ -n "$cand" ] && [ -x "$cand" ] && { echo "$cand"; return 0; }
+    done
+    return 1
+}
+
+download_prebuilt_badvpn() {
+    local arch=""
+    case "$(uname -m 2>/dev/null || true)" in
+        x86_64|amd64) arch="amd64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        *) return 1 ;;
+    esac
+
+    local base_url="${JOIF_BADVPN_RELEASE_URL:-https://github.com/manuel3200/joif-script/releases/download/badvpn-v1}"
+    local dest_bin="${JOIF_BADVPN_DEST:-/usr/local/bin/badvpn-udpgw}"
+    local bin_name="badvpn-udpgw-linux-${arch}"
+    local tmp_dir
+    tmp_dir=$(mktemp -d /tmp/joif-badvpn-XXXXXX) || return 1
+
+    local bin_tmp="${tmp_dir}/${bin_name}"
+    local sums_tmp="${tmp_dir}/SHA256SUMS.txt"
+
+    _fetch_url() {
+        local url="$1" out="$2"
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL --connect-timeout 10 --max-time 60 -o "$out" "$url" >/dev/null 2>&1
+        elif command -v wget >/dev/null 2>&1; then
+            wget -qO "$out" --timeout=60 "$url" >/dev/null 2>&1
+        else
+            return 1
+        fi
+    }
+
+    if ! _fetch_url "${base_url}/${bin_name}" "$bin_tmp" \
+        || ! _fetch_url "${base_url}/SHA256SUMS.txt" "$sums_tmp"; then
+        rm -rf "$tmp_dir" 2>/dev/null || true
+        return 1
+    fi
+
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        rm -rf "$tmp_dir" 2>/dev/null || true
+        return 1
+    fi
+
+    local expected actual
+    expected=$(awk -v target="$bin_name" '$2 == target || $2 == ("*" target) {print $1; exit}' "$sums_tmp" 2>/dev/null | tr -d '\r\n ')
+    actual=$(sha256sum "$bin_tmp" 2>/dev/null | awk '{print $1}' | tr -d '\r\n ')
+    if [[ ! "$expected" =~ ^[0-9a-fA-F]{64}$ ]] || [ "${expected,,}" != "${actual,,}" ]; then
+        echo -e "  ${yellow}⚠ Falló la verificación SHA-256 de ${bin_name} (esperado: ${expected:-ninguno}).${plain}"
+        rm -rf "$tmp_dir" 2>/dev/null || true
+        return 1
+    fi
+
+    chmod 0755 "$bin_tmp" 2>/dev/null || true
+    local rc=0
+    "$bin_tmp" --help >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -gt 1 ]; then
+        rm -rf "$tmp_dir" 2>/dev/null || true
+        return 1
+    fi
+
+    mkdir -p "$(dirname "$dest_bin")" 2>/dev/null || true
+    if ! install -m 0755 "$bin_tmp" "$dest_bin" 2>/dev/null; then
+        rm -rf "$tmp_dir" 2>/dev/null || true
+        return 1
+    fi
+    rm -rf "$tmp_dir" 2>/dev/null || true
+    return 0
+}
+
+compile_badvpn_from_source() {
+    local build_log="${JOIF_BADVPN_BUILD_LOG:-/tmp/joif-badvpn-build.log}"
+    local dest_bin="${JOIF_BADVPN_DEST:-/usr/local/bin/badvpn-udpgw}"
+    local commit_sha="07268f02706e78e282e19641b5d1d41e8e89bf31"
+    local tarball_url="https://github.com/ambrop72/badvpn/archive/${commit_sha}.tar.gz"
+    local tmp_dir
+    tmp_dir=$(mktemp -d /tmp/joif-badvpn-XXXXXX) || return 1
+
+    : > "$build_log" 2>/dev/null || true
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq -o DPkg::Lock::Timeout=60 >>"$build_log" 2>&1 \
+        && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o DPkg::Lock::Timeout=60 cmake make gcc g++ build-essential >>"$build_log" 2>&1 || {
+            rm -rf "$tmp_dir" 2>/dev/null || true
+            return 1
+        }
+
+    local archive_path="${tmp_dir}/badvpn.tar.gz"
+    local src_dir="${tmp_dir}/src"
+    mkdir -p "$src_dir"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 10 --max-time 90 -o "$archive_path" "$tarball_url" >>"$build_log" 2>&1 || { rm -rf "$tmp_dir" 2>/dev/null || true; return 1; }
+    elif command -v wget >/dev/null 2>&1; then
+        wget -O "$archive_path" --timeout=90 "$tarball_url" >>"$build_log" 2>&1 || { rm -rf "$tmp_dir" 2>/dev/null || true; return 1; }
+    else
+        rm -rf "$tmp_dir" 2>/dev/null || true
+        return 1
+    fi
+
+    tar -xzf "$archive_path" --strip-components=1 -C "$src_dir" >>"$build_log" 2>&1 || {
+        rm -rf "$tmp_dir" 2>/dev/null || true
+        return 1
+    }
+
+    local jobs
+    jobs=$(nproc 2>/dev/null || echo 1)
+    [[ ! "$jobs" =~ ^[0-9]+$ ]] && jobs=1
+    if cmake -S "$src_dir" -B "${tmp_dir}/build" \
+            -DBUILD_NOTHING_BY_DEFAULT=1 \
+            -DBUILD_UDPGW=1 \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_C_FLAGS="-Wno-error=incompatible-pointer-types -Wno-error=implicit-function-declaration -Wno-error=int-conversion" \
+            >>"$build_log" 2>&1 \
+        && cmake --build "${tmp_dir}/build" --target badvpn-udpgw -j"$jobs" >>"$build_log" 2>&1 \
+        && [ -x "${tmp_dir}/build/udpgw/badvpn-udpgw" ] \
+        && mkdir -p "$(dirname "$dest_bin")" 2>/dev/null \
+        && install -m 0755 "${tmp_dir}/build/udpgw/badvpn-udpgw" "$dest_bin" >>"$build_log" 2>&1; then
+        rm -rf "$tmp_dir" 2>/dev/null || true
+        return 0
+    fi
+
+    rm -rf "$tmp_dir" 2>/dev/null || true
+    return 1
+}
+
+install_badvpn_units() {
+    local badvpn_bin="$1"
+    [ -x "$badvpn_bin" ] || return 1
+
+    getent group joif_tunnels >/dev/null 2>&1 || groupadd -r joif_tunnels 2>/dev/null || true
+    systemctl stop badvpn-dual badvpn-7300 badvpn-7200 2>/dev/null || true
+    systemctl disable badvpn-dual 2>/dev/null || true
+    rm -f /etc/systemd/system/badvpn-dual.service /bin/JOIF-badvpn 2>/dev/null || true
+    pkill -9 -x badvpn-udpgw 2>/dev/null || true
+
+    local port
+    for port in 7300 7200; do
+        cat << EOF > "/etc/systemd/system/badvpn-${port}.service"
+[Unit]
+Description=BadVPN UDP Gateway (Port ${port})
+After=network.target
+
+[Service]
+Type=simple
+User=nobody
+Group=joif_tunnels
+NoNewPrivileges=true
+PrivateTmp=true
+ExecStart=${badvpn_bin} --listen-addr 127.0.0.1:${port} --max-clients 1000 --max-connections-for-client 500 --client-socket-sndbuf 65536
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    done
+
+    systemctl daemon-reload
+    systemctl enable badvpn-7300 badvpn-7200 >/dev/null 2>&1
+    systemctl restart badvpn-7300 badvpn-7200
+}
+
 gestionar_badvpn() {
     ui_title "BADVPN UDP-GW (PUERTOS 7300 Y 7200)"
     if systemctl is-active --quiet badvpn-7300 || systemctl is-active --quiet badvpn-7200; then
@@ -279,64 +444,37 @@ gestionar_badvpn() {
     fi
 
     local badvpn_bin=""
-    for cand in /usr/local/bin/badvpn-udpgw /usr/bin/badvpn-udpgw "$(command -v badvpn-udpgw 2>/dev/null || true)"; do
-        [ -n "$cand" ] && [ -x "$cand" ] && { badvpn_bin="$cand"; break; }
-    done
+    badvpn_bin=$(find_badvpn_bin || true)
 
     if [ -z "$badvpn_bin" ]; then
-        echo -e " ${yellow}[*] Compilando badvpn-udpgw...${plain}"
-        DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq cmake make gcc g++ build-essential unzip >/dev/null 2>&1
-        local tmp_dir
-        tmp_dir=$(mktemp -d /tmp/joif-badvpn-XXXXXX)
-        if [ -n "$tmp_dir" ] && [ -d "$tmp_dir" ]; then
-            if wget -qO "${tmp_dir}/badvpn.zip" https://github.com/ambrop72/badvpn/archive/master.zip \
-                && unzip -qo "${tmp_dir}/badvpn.zip" -d "$tmp_dir" \
-                && [ -d "${tmp_dir}/badvpn-master" ]; then
-                (cd "${tmp_dir}/badvpn-master" && mkdir -p build && cd build && cmake .. -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1 >/dev/null 2>&1 && make install >/dev/null 2>&1)
-            fi
-            rm -rf "$tmp_dir" 2>/dev/null || true
+        echo -e " ${yellow}[*] Descargando binario estático precompilado badvpn-udpgw...${plain}"
+        if download_prebuilt_badvpn; then
+            echo -e "  ${green}✔ Binario precompilado verificado (SHA-256 OK).${plain}"
+            badvpn_bin=$(find_badvpn_bin || true)
+        else
+            echo -e " ${yellow}[*] Precompilado no disponible; compilando badvpn-udpgw desde fuente...${plain}"
+            compile_badvpn_from_source || true
+            badvpn_bin=$(find_badvpn_bin || true)
         fi
-        badvpn_bin="/usr/local/bin/badvpn-udpgw"
     fi
 
-    if [ ! -x "$badvpn_bin" ]; then
+    if [ ! -x "${badvpn_bin:-}" ]; then
         echo -e "  ${red}✖ No se pudo compilar o localizar badvpn-udpgw.${plain}"
+        if [ -s /tmp/joif-badvpn-build.log ]; then
+            echo -e "  ${yellow}Últimas líneas de /tmp/joif-badvpn-build.log:${plain}"
+            tail -n 12 /tmp/joif-badvpn-build.log 2>/dev/null | sed 's/^/    /'
+        fi
         pause; return
     fi
 
-    systemctl stop badvpn-dual badvpn-7300 badvpn-7200 2>/dev/null || true
-    systemctl disable badvpn-dual 2>/dev/null || true
-    rm -f /etc/systemd/system/badvpn-dual.service /bin/JOIF-badvpn 2>/dev/null || true
-    pkill -9 -x badvpn-udpgw 2>/dev/null || true
-
-    for port in 7300 7200; do
-        cat << EOF > "/etc/systemd/system/badvpn-${port}.service"
-[Unit]
-Description=BadVPN UDP Gateway (Port ${port})
-After=network.target
-
-[Service]
-Type=simple
-User=root
-ExecStart=${badvpn_bin} --listen-addr 127.0.0.1:${port} --max-clients 1000 --max-connections-for-client 500 --client-socket-sndbuf 65536
-Restart=always
-RestartSec=2
-LimitNOFILE=65535
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    done
-
-    systemctl daemon-reload
-    systemctl enable badvpn-7300 badvpn-7200 >/dev/null 2>&1
-    systemctl restart badvpn-7300 badvpn-7200
+    install_badvpn_units "$badvpn_bin"
 
     sleep 1
     if systemctl is-active --quiet badvpn-7300 && systemctl is-active --quiet badvpn-7200; then
-        echo -e "\n  ${green}✔ BadVPN activo en 127.0.0.1:7300 y 127.0.0.1:7200 (500 conn/cliente, sndbuf 64KB).${plain}"
+        echo -e "\n  ${green}✔ BadVPN activo en 127.0.0.1:7300 y 127.0.0.1:7200 (500 conn/cliente, sndbuf 64KB, aislado en grupo joif_tunnels).${plain}"
     else
         echo -e "\n  ${red}✖ Error al iniciar BadVPN.${plain}"
+        journalctl -u badvpn-7300 -n 8 --no-pager 2>/dev/null || true
     fi
     pause
 }
@@ -361,7 +499,12 @@ gestionar_stunnel() {
         esac
     fi
 
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq stunnel4 openssl >/dev/null 2>&1
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq -o DPkg::Lock::Timeout=60 >/dev/null 2>&1 \
+        && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o DPkg::Lock::Timeout=60 stunnel4 openssl >/dev/null 2>&1
+    if ! command -v stunnel4 >/dev/null 2>&1 && [ ! -x /usr/bin/stunnel4 ]; then
+        echo -e "\n  ${red}✖ No se pudo instalar stunnel4 (revisa apt o el bloqueo de dpkg).${plain}"
+        pause; return 1
+    fi
     mkdir -p /etc/stunnel
     if [ ! -f /etc/stunnel/stunnel.pem ]; then
         openssl req -new -newkey rsa:2048 -days 3650 -nodes -x509 \
@@ -385,11 +528,16 @@ EOF
 
     sed -i 's/ENABLED=0/ENABLED=1/g' /etc/default/stunnel4 2>/dev/null || true
     systemctl enable stunnel4 >/dev/null 2>&1
-    systemctl restart stunnel4
-    ensure_firewall_port 443 "tcp"
-    persist_firewall
-
-    echo -e "\n  ${green}✔ Stunnel SSL 443 activo -> WebSocket 80.${plain}"
+    systemctl restart stunnel4 2>/dev/null || true
+    sleep 1
+    if systemctl is-active --quiet stunnel4 2>/dev/null; then
+        ensure_firewall_port 443 "tcp"
+        persist_firewall
+        echo -e "\n  ${green}✔ Stunnel SSL 443 activo -> WebSocket 80.${plain}"
+    else
+        echo -e "\n  ${red}✖ Error al iniciar Stunnel SSL (puerto 443):${plain}"
+        journalctl -u stunnel4 -n 10 --no-pager 2>/dev/null || true
+    fi
     pause
 }
 
@@ -470,5 +618,10 @@ menu_protocolos() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    if [[ "${1:-}" == "--apply-badvpn" ]]; then
+        _bad_bin=$(find_badvpn_bin || true)
+        [ -n "$_bad_bin" ] && install_badvpn_units "$_bad_bin"
+        exit $?
+    fi
     menu_protocolos "$@"
 fi

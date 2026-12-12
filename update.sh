@@ -208,11 +208,21 @@ EOF
         systemctl daemon-reload
     fi
 
-    # Asegurar Environment=NODE_ENV=production en joif.service
+    # Asegurar Environment=NODE_ENV=production y TimeoutStopSec=5 en joif.service
     local JOIF_SVC="/etc/systemd/system/joif.service"
-    if [ -f "$JOIF_SVC" ] && grep -q '^\[Service\]' "$JOIF_SVC" && ! grep -qE '^[[:space:]]*Environment=.*NODE_ENV=production([[:space:]]|$)' "$JOIF_SVC"; then
-        sed -i '/^\[Service\][[:space:]]*$/a Environment=NODE_ENV=production' "$JOIF_SVC"
-        systemctl daemon-reload 2>/dev/null || true
+    if [ -f "$JOIF_SVC" ] && grep -qE '^[[:space:]]*\[Service\][[:space:]]*$' "$JOIF_SVC"; then
+        local JOIF_SVC_CHANGED=0
+        if ! grep -qE '^[[:space:]]*Environment=.*NODE_ENV=production([[:space:]]|$)' "$JOIF_SVC"; then
+            sed -i '/^[[:space:]]*\[Service\][[:space:]]*$/a Environment=NODE_ENV=production' "$JOIF_SVC"
+            JOIF_SVC_CHANGED=1
+        fi
+        if ! grep -qE '^[[:space:]]*TimeoutStopSec=' "$JOIF_SVC"; then
+            sed -i '/^[[:space:]]*\[Service\][[:space:]]*$/a TimeoutStopSec=5' "$JOIF_SVC"
+            JOIF_SVC_CHANGED=1
+        fi
+        if [ "$JOIF_SVC_CHANGED" = "1" ]; then
+            systemctl daemon-reload 2>/dev/null || true
+        fi
     fi
 
     # Asegurar TimeoutStopSec=5 en joif-proxy.service para evitar demoras de 90s al reiniciar
@@ -247,6 +257,32 @@ EOF
         fi
     fi
 
+    getent group joif_tunnels >/dev/null 2>&1 || groupadd -r joif_tunnels 2>/dev/null || true
+
+    # Migrar badvpn-7300 / badvpn-7200 existentes a User=nobody + Group=joif_tunnels + TimeoutStopSec=5
+    local BADVPN_MIGRATED=0
+    local badvpn_port badvpn_svc
+    for badvpn_port in 7300 7200; do
+        badvpn_svc="/etc/systemd/system/badvpn-${badvpn_port}.service"
+        if [ -f "$badvpn_svc" ] && grep -qE '^[[:space:]]*\[Service\][[:space:]]*$' "$badvpn_svc"; then
+            if grep -qE '^[[:space:]]*User=root([[:space:]]|$)' "$badvpn_svc"; then
+                sed -i -E 's/^[[:space:]]*User=root([[:space:]]|$)/User=nobody\1/' "$badvpn_svc"
+                BADVPN_MIGRATED=1
+            fi
+            if ! grep -qE '^[[:space:]]*Group=joif_tunnels([[:space:]]|$)' "$badvpn_svc"; then
+                sed -i '/^[[:space:]]*\[Service\][[:space:]]*$/a Group=joif_tunnels' "$badvpn_svc"
+                BADVPN_MIGRATED=1
+            fi
+            if ! grep -qE '^[[:space:]]*TimeoutStopSec=' "$badvpn_svc"; then
+                sed -i '/^[[:space:]]*\[Service\][[:space:]]*$/a TimeoutStopSec=5' "$badvpn_svc"
+                BADVPN_MIGRATED=1
+            fi
+        fi
+    done
+    if [ "$BADVPN_MIGRATED" = "1" ]; then
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+
     echo -e " \033[1;33m[*] Reiniciando servicios activos...\033[0m"
     systemctl is-active --quiet joif-proxy && systemctl restart joif-proxy 2>/dev/null || true
     systemctl is-active --quiet joif-limitador && systemctl restart joif-limitador 2>/dev/null || true
@@ -254,7 +290,6 @@ EOF
     systemctl is-active --quiet badvpn-7200 && systemctl restart badvpn-7200 2>/dev/null || true
     systemctl is-active --quiet joif-smartdns-watchdog && systemctl restart joif-smartdns-watchdog 2>/dev/null || true
     systemctl is-active --quiet joif-telegram && systemctl restart joif-telegram 2>/dev/null || true
-    getent group joif_tunnels >/dev/null 2>&1 || groupadd -r joif_tunnels 2>/dev/null || true
     bash /root/joif-core/modules/network/firewall_manager.sh --apply >/dev/null 2>&1 || true
 
     echo -e "\033[1;36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"

@@ -230,44 +230,60 @@ echo -e "\n ${yellow}[*] Paso 4: Optimizando BadVPN UDP-GW (Puertos 7300 y 7200)
 BADVPN_BIN="/usr/local/bin/badvpn-udpgw"
 [ ! -f "$BADVPN_BIN" ] && BADVPN_BIN=$(command -v badvpn-udpgw 2>/dev/null || echo "/usr/bin/badvpn-udpgw")
 
-if [ -f "$BADVPN_BIN" ]; then
-    cat << EOF > /etc/systemd/system/badvpn-7300.service
+if [ -x "$BADVPN_BIN" ]; then
+    getent group joif_tunnels >/dev/null 2>&1 || groupadd -r joif_tunnels 2>/dev/null || true
+    if [ -x /root/joif-core/modules/network/protocol_manager.sh ]; then
+        bash /root/joif-core/modules/network/protocol_manager.sh --apply-badvpn >/dev/null 2>&1 || true
+    else
+        cat << EOF > /etc/systemd/system/badvpn-7300.service
 [Unit]
 Description=BadVPN UDP Gateway (Port 7300)
 After=network.target
 
 [Service]
 Type=simple
-User=root
+User=nobody
+Group=joif_tunnels
+NoNewPrivileges=true
+PrivateTmp=true
 ExecStart=$BADVPN_BIN --listen-addr 127.0.0.1:7300 --max-clients 1000 --max-connections-for-client 500 --client-socket-sndbuf 65536
 Restart=always
 RestartSec=2
+TimeoutStopSec=5
 LimitNOFILE=65535
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-    cat << EOF > /etc/systemd/system/badvpn-7200.service
+        cat << EOF > /etc/systemd/system/badvpn-7200.service
 [Unit]
 Description=BadVPN UDP Gateway (Port 7200)
 After=network.target
 
 [Service]
 Type=simple
-User=root
+User=nobody
+Group=joif_tunnels
+NoNewPrivileges=true
+PrivateTmp=true
 ExecStart=$BADVPN_BIN --listen-addr 127.0.0.1:7200 --max-clients 1000 --max-connections-for-client 500 --client-socket-sndbuf 65536
 Restart=always
 RestartSec=2
+TimeoutStopSec=5
 LimitNOFILE=65535
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-    systemctl daemon-reload >/dev/null 2>&1
-    systemctl restart badvpn-7300 badvpn-7200 >/dev/null 2>&1
-    echo -e " ${green}✔ BadVPN optimizado para 500 conexiones UDP por cliente y reiniciado.${plain}"
+        systemctl daemon-reload >/dev/null 2>&1
+        systemctl enable badvpn-7300 badvpn-7200 >/dev/null 2>&1
+        systemctl restart badvpn-7300 badvpn-7200 >/dev/null 2>&1
+    fi
+    echo -e " ${green}✔ BadVPN optimizado para 500 conexiones UDP por cliente y aislado en grupo joif_tunnels.${plain}"
+else
+    echo -e " ${yellow}[*] BadVPN aún no instalado (actívalo desde: menu -> 2 -> 2).${plain}"
 fi
 
 systemctl is-active --quiet badvpn-7300.service && echo -e " ${green}✔ badvpn-7300: ACTIVO${plain}" || echo -e " ${red}⚠ badvpn-7300: INACTIVO${plain}"

@@ -1978,3 +1978,165 @@ test('Telegram ops (Git Bash): telegram_manager.sh hardens systemd unit & menu, 
     assert.equal(rawBuf.includes(13), false, `${rel} contiene bytes CR (\\r)`);
   }
 });
+
+test('BadVPN static release workflow, fail-closed SHA-256 download, anti-SSRF isolation, and fresh-VPS setup/update hardening', t => {
+  const workflowRaw = fs.readFileSync(path.join(__dirname, '.github', 'workflows', 'build-badvpn.yml'), 'utf8');
+  const protocolScript = fs.readFileSync(path.join(__dirname, 'modules', 'network', 'protocol_manager.sh'), 'utf8');
+  const tuningScript = fs.readFileSync(path.join(__dirname, 'modules', 'system', 'network_tuning.sh'), 'utf8');
+  const setupScript = fs.readFileSync(path.join(__dirname, 'setup'), 'utf8');
+  const updateScript = fs.readFileSync(path.join(__dirname, 'update.sh'), 'utf8');
+
+  for (const [rel, raw] of [
+    ['.github/workflows/build-badvpn.yml', workflowRaw],
+    ['modules/network/protocol_manager.sh', protocolScript],
+    ['modules/system/network_tuning.sh', tuningScript],
+    ['setup', setupScript],
+    ['update.sh', updateScript]
+  ]) {
+    assert.equal(raw.includes('\r'), false, `${rel} debe usar saltos LF sin CR`);
+  }
+
+  // 1. Workflow estático multi-arquitectura con commit fijo + SHA256SUMS.txt
+  assert.match(workflowRaw, /07268f02706e78e282e19641b5d1d41e8e89bf31/);
+  assert.match(workflowRaw, /badvpn-udpgw-linux-amd64/);
+  assert.match(workflowRaw, /badvpn-udpgw-linux-arm64/);
+  assert.match(workflowRaw, /SHA256SUMS\.txt/);
+  assert.match(workflowRaw, /-DCMAKE_EXE_LINKER_FLAGS="-static"/);
+  assert.match(workflowRaw, /statically linked/);
+
+  // 2. protocol_manager.sh: descarga fail-closed con SHA256SUMS, fallback CMake 3.5+ / GCC 14+, User=nobody + Group=joif_tunnels, stunnel4 real check
+  assert.match(protocolScript, /download_prebuilt_badvpn\(\)/);
+  assert.match(protocolScript, /SHA256SUMS\.txt/);
+  assert.match(protocolScript, /07268f02706e78e282e19641b5d1d41e8e89bf31/);
+  assert.match(protocolScript, /-DCMAKE_POLICY_VERSION_MINIMUM=3\.5/);
+  assert.match(protocolScript, /Wno-error=incompatible-pointer-types/);
+  assert.match(protocolScript, /User=nobody/);
+  assert.match(protocolScript, /Group=joif_tunnels/);
+  assert.match(protocolScript, /systemctl is-active --quiet stunnel4/);
+
+  // 3. network_tuning.sh: mantiene BadVPN aislado en User=nobody + Group=joif_tunnels
+  assert.match(tuningScript, /User=nobody/);
+  assert.match(tuningScript, /Group=joif_tunnels/);
+  assert.match(tuningScript, /TimeoutStopSec=5/);
+
+  // 4. setup: DPkg::Lock::Timeout=60, iptables-persistent, auto-SWAP antes de npm install, TimeoutStopSec=5 en joif.service
+  assert.match(setupScript, /DPkg::Lock::Timeout=60/);
+  assert.match(setupScript, /iptables-persistent/);
+  assert.match(setupScript, /swap_manager\.sh --auto/);
+  assert.ok(setupScript.indexOf('swap_manager.sh --auto') < setupScript.indexOf('npm install --omit=dev'));
+  assert.match(setupScript, /TimeoutStopSec=5/);
+
+  // 5. Git Bash: prueba funcional de download_prebuilt_badvpn (SHA-256 bueno vs corrupto/rechazado)
+  const crypto = require('node:crypto');
+  const toPosix = p => p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`);
+  const dir = fixture(t);
+  const srcRepo = path.join(dir, 'repo');
+  const binDir = path.join(dir, 'bin');
+  const releaseDir = path.join(dir, 'release');
+  const destBin = path.join(dir, 'out', 'badvpn-udpgw');
+  fs.mkdirSync(path.join(srcRepo, 'core'), { recursive: true });
+  fs.mkdirSync(path.join(srcRepo, 'modules', 'network'), { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(releaseDir, { recursive: true });
+  fs.writeFileSync(path.join(srcRepo, 'core', 'utils.sh'), '#!/bin/bash\nplain=""\nyellow=""\ngreen=""\nred=""\n', 'utf8');
+  fs.writeFileSync(path.join(srcRepo, 'modules', 'network', 'protocol_manager.sh'), protocolScript, 'utf8');
+
+  const fakeBinary = Buffer.from('#!/bin/bash\necho "usage: --listen-addr"\nexit 0\n', 'utf8');
+  const goodHash = crypto.createHash('sha256').update(fakeBinary).digest('hex');
+  fs.writeFileSync(path.join(releaseDir, 'badvpn-udpgw-linux-amd64'), fakeBinary, { mode: 0o755 });
+  fs.writeFileSync(path.join(releaseDir, 'SHA256SUMS.txt'), `${goodHash}  badvpn-udpgw-linux-amd64\n`, 'utf8');
+
+  const writeStub = (name, body) => fs.writeFileSync(path.join(binDir, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+  writeStub('uname', 'echo "x86_64"');
+  writeStub('curl', `
+    out=""
+    url=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -o) out="$2"; shift 2 ;;
+        http*|file*) url="$1"; shift ;;
+        *) shift ;;
+      esac
+    done
+    fname="\${url##*/}"
+    src="${toPosix(releaseDir)}/$fname"
+    [ -f "$src" ] || exit 22
+    cp -f "$src" "$out"
+  `);
+
+  const okRes = execFileSync(
+    resolveBashBin(),
+    ['-c', 'export PATH="$1:$PATH"; export JOIF_BADVPN_RELEASE_URL="https://example.invalid/rel"; export JOIF_BADVPN_DEST="$2"; source "$3"; download_prebuilt_badvpn && [ -x "$2" ] && echo "SHA_OK"', '_', toPosix(binDir), toPosix(destBin), toPosix(path.join(srcRepo, 'modules', 'network', 'protocol_manager.sh'))],
+    { cwd: dir, env: { ...process.env }, encoding: 'utf8' }
+  );
+  assert.match(okRes, /SHA_OK/);
+
+  // Caso checksum adulterado -> fail-closed (borra destino previo para comprobar que no lo instala)
+  fs.rmSync(destBin, { force: true });
+  fs.writeFileSync(path.join(releaseDir, 'SHA256SUMS.txt'), `${'0'.repeat(64)}  badvpn-udpgw-linux-amd64\n`, 'utf8');
+  const badRes = execFileSync(
+    resolveBashBin(),
+    ['-c', 'export PATH="$1:$PATH"; export JOIF_BADVPN_RELEASE_URL="https://example.invalid/rel"; export JOIF_BADVPN_DEST="$2"; source "$3"; if download_prebuilt_badvpn; then echo "UNEXPECTED_OK"; else echo "SHA_REJECTED"; fi', '_', toPosix(binDir), toPosix(destBin), toPosix(path.join(srcRepo, 'modules', 'network', 'protocol_manager.sh'))],
+    { cwd: dir, env: { ...process.env }, encoding: 'utf8' }
+  );
+  assert.match(badRes, /SHA_REJECTED/);
+  assert.equal(fs.existsSync(destBin), false, 'checksum inválido no debe instalar binario');
+
+  // 6. Git Bash: prueba funcional de migración BadVPN User=root -> nobody + Group=joif_tunnels + TimeoutStopSec=5 en update.sh
+  const etcDir = path.join(dir, 'etc');
+  const callsLog = path.join(dir, 'update-calls.log');
+  const updRepo = path.join(dir, 'joif-upd');
+  fs.mkdirSync(path.join(updRepo, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(updRepo, 'core'), { recursive: true });
+  fs.mkdirSync(path.join(updRepo, 'modules', 'system'), { recursive: true });
+  fs.mkdirSync(path.join(updRepo, 'modules', 'network'), { recursive: true });
+  fs.mkdirSync(path.join(updRepo, 'node_modules', 'ws'), { recursive: true });
+  fs.mkdirSync(etcDir, { recursive: true });
+  fs.writeFileSync(path.join(updRepo, 'menu.sh'), '#!/bin/bash\n', 'utf8');
+  fs.writeFileSync(path.join(updRepo, 'limitador.sh'), '#!/bin/bash\n', 'utf8');
+  fs.writeFileSync(path.join(updRepo, 'modules', 'system', 'network_tuning.sh'), '#!/bin/bash\n', 'utf8');
+  fs.writeFileSync(path.join(updRepo, 'modules', 'network', 'smartdns_client.sh'), '#!/bin/bash\n', 'utf8');
+  fs.writeFileSync(path.join(updRepo, 'modules', 'network', 'firewall_manager.sh'), '#!/bin/bash\nexit 0\n', 'utf8');
+  fs.writeFileSync(path.join(etcDir, 'badvpn-7300.service'), '[Unit]\nDescription=BadVPN 7300\n\n[Service]\nType=simple\nUser=root\nExecStart=/usr/local/bin/badvpn-udpgw --listen-addr 127.0.0.1:7300\n', 'utf8');
+  fs.writeFileSync(path.join(etcDir, 'joif.service'), '[Unit]\nDescription=JOIF\n\n[Service]\nType=simple\nEnvironment=NODE_ENV=production\nExecStart=/usr/bin/node server.js\n', 'utf8');
+
+  const patchedUpdate = updateScript
+    .replaceAll('/root/joif-core', toPosix(updRepo))
+    .replaceAll('/etc/systemd/system/badvpn-', `${toPosix(etcDir)}/badvpn-`)
+    .replaceAll('/etc/systemd/system/joif.service', toPosix(path.join(etcDir, 'joif.service')))
+    .replaceAll('/etc/systemd/system/joif-proxy.service', toPosix(path.join(etcDir, 'joif-proxy.service')))
+    .replaceAll('/etc/systemd/system/joif-api.service', toPosix(path.join(etcDir, 'joif-api.service')))
+    .replaceAll('/etc/systemd/system/joif-telegram.service', toPosix(path.join(etcDir, 'joif-telegram.service')))
+    .replaceAll('/etc/ssh/sshd_config.d', toPosix(path.join(etcDir, 'sshd_config.d')))
+    .replaceAll('/run/sshd', toPosix(path.join(dir, 'run_sshd')))
+    .replaceAll('/etc/security/limits.d', toPosix(path.join(etcDir, 'limits.d')))
+    .replaceAll('/etc/sysctl.d/99-vpn-tuning.conf', toPosix(path.join(etcDir, '99-vpn-tuning.conf')))
+    .replaceAll('/usr/local/bin/', `${toPosix(path.join(dir, 'ulbin'))}/`)
+    .replaceAll('/usr/bin/', `${toPosix(path.join(dir, 'ubin'))}/`)
+    .replaceAll('/bin/menu', toPosix(path.join(dir, 'bin_menu')))
+    .replaceAll('/root/.bashrc', toPosix(path.join(dir, '.bashrc')));
+  fs.writeFileSync(path.join(updRepo, 'update.sh'), patchedUpdate, 'utf8');
+
+  writeStub('clear', 'exit 0');
+  writeStub('git', 'if [ "$1" = "status" ]; then exit 0; fi\nexit 0');
+  writeStub('sshd', 'exit 0');
+  writeStub('getent', 'exit 0');
+  writeStub('groupadd', 'exit 0');
+  writeStub('npm', 'exit 0');
+  writeStub('systemctl', `echo "SYSTEMCTL:$*" >> "${toPosix(callsLog)}"\nif [ "$1" = "is-active" ]; then exit 0; fi\nexit 0`);
+
+  execFileSync(
+    resolveBashBin(),
+    ['-c', 'export PATH="$1:$PATH"; "$2"', '_', toPosix(binDir), toPosix(path.join(updRepo, 'update.sh'))],
+    { cwd: dir, env: { ...process.env }, encoding: 'utf8' }
+  );
+
+  const migratedBad = fs.readFileSync(path.join(etcDir, 'badvpn-7300.service'), 'utf8');
+  assert.match(migratedBad, /^User=nobody$/m);
+  assert.equal(/^User=root$/m.test(migratedBad), false);
+  assert.match(migratedBad, /^Group=joif_tunnels$/m);
+  assert.match(migratedBad, /^TimeoutStopSec=5$/m);
+
+  const migratedJoif = fs.readFileSync(path.join(etcDir, 'joif.service'), 'utf8');
+  assert.match(migratedJoif, /^TimeoutStopSec=5$/m);
+});

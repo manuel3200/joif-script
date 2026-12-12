@@ -8,8 +8,8 @@ const { createProxyServer, createShutdown, parseTarget, parsePorts, resolveHighW
 test('parseTarget extracts valid local ports and falls back safely', () => {
   assert.equal(parseTarget('127.0.0.1:22', 22), 22);
   assert.equal(parseTarget('127.0.0.1:143', 22), 143);
-  assert.equal(parseTarget('localhost:7300', 22), 7300);
-  // Rejects external hosts or forbidden ports
+  // Rejects external hosts, unauthenticated BadVPN 7300 routing, or forbidden ports
+  assert.equal(parseTarget('localhost:7300', 22), 22);
   assert.equal(parseTarget('example.com:22', 22), 22);
   assert.equal(parseTarget('127.0.0.1:8080', 22), 22);
   assert.equal(parseTarget(null, 22), 22);

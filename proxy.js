@@ -7,7 +7,7 @@ const security = require('./backend-security');
 
 const PROXY_PORT = Number(process.env.PROXY_PORT) || 80;
 const SSH_PORT = Number(process.env.SSH_PORT) || 22;
-const ALLOWED_TARGET_PORTS = new Set([22, 143, 7300, SSH_PORT]);
+const ALLOWED_TARGET_PORTS = new Set([22, 143, SSH_PORT]);
 
 function resolvePositiveInt(rawValue, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) {
   if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {

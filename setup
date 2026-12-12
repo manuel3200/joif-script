@@ -46,10 +46,14 @@ if [ -f /etc/needrestart/needrestart.conf ]; then
 fi
 
 echo -e "\n${blue}[1/6] Instalando paquetes base...${plain}"
-apt-get update -qq >/dev/null 2>&1
-paquetes=("curl" "wget" "git" "unzip" "sqlite3" "net-tools" "lsof" "jq" "psmisc" "iptables" "dnsutils" "openssl")
+apt-get update -qq -o DPkg::Lock::Timeout=60 >/dev/null 2>&1 || true
+if command -v debconf-set-selections >/dev/null 2>&1; then
+    echo "iptables-persistent iptables-persistent/autosave_v4 boolean true" | debconf-set-selections >/dev/null 2>&1 || true
+    echo "iptables-persistent iptables-persistent/autosave_v6 boolean true" | debconf-set-selections >/dev/null 2>&1 || true
+fi
+paquetes=("curl" "wget" "git" "unzip" "sqlite3" "net-tools" "lsof" "jq" "psmisc" "iptables" "iptables-persistent" "dnsutils" "openssl")
 for pkg in "${paquetes[@]}"; do
-    if apt-get install -y -qq "$pkg" >/dev/null 2>&1; then
+    if apt-get install -y -qq -o DPkg::Lock::Timeout=60 "$pkg" >/dev/null 2>&1; then
         echo -e "  ${green}✔${plain} ${pkg}"
     else
         echo -e "  ${red}✖${plain} ${pkg} (falló)"
@@ -71,9 +75,9 @@ if command -v node >/dev/null 2>&1; then
 fi
 if ! command -v node >/dev/null 2>&1 || [ "$NODE_MAJOR" -lt 20 ]; then
     echo -e "  ${yellow}[*] Instalando Node.js 20 LTS desde NodeSource...${plain}"
-    apt-get install -y -qq ca-certificates gnupg >/dev/null 2>&1 || true
+    apt-get install -y -qq -o DPkg::Lock::Timeout=60 ca-certificates gnupg >/dev/null 2>&1 || true
     curl -fsSL --connect-timeout 10 https://deb.nodesource.com/setup_20.x 2>/dev/null | bash - >/dev/null 2>&1
-    apt-get install -y -qq nodejs >/dev/null 2>&1
+    apt-get install -y -qq -o DPkg::Lock::Timeout=60 nodejs >/dev/null 2>&1
 fi
 NODE_BIN=$(command -v node 2>/dev/null || echo "/usr/bin/node")
 NODE_MAJOR_AFTER=$("$NODE_BIN" -v 2>/dev/null | sed 's/^v//' | cut -d. -f1)
@@ -257,6 +261,14 @@ elif [ -f "package-lock.json" ] && command -v sha256sum >/dev/null 2>&1; then
     [ -n "$CUR_LOCK" ] && [ "$CUR_LOCK" != "$OLD_LOCK" ] && NEED_SETUP_NPM=1
 fi
 if [ "$NEED_SETUP_NPM" -eq 1 ]; then
+    if command -v swapon >/dev/null 2>&1 && [ -r /proc/meminfo ]; then
+        SETUP_RAM_MB=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)
+        [[ ! "${SETUP_RAM_MB:-}" =~ ^[0-9]+$ ]] && SETUP_RAM_MB=1024
+        if [ "$SETUP_RAM_MB" -le 1536 ] && [ -z "$(swapon --show --noheadings 2>/dev/null)" ] && [ -f /root/joif-core/modules/system/swap_manager.sh ]; then
+            echo -e "  ${yellow}[*] RAM <= 1536 MB (${SETUP_RAM_MB} MB) sin SWAP activo: habilitando SWAP automático...${plain}"
+            bash /root/joif-core/modules/system/swap_manager.sh --auto >/dev/null 2>&1 || true
+        fi
+    fi
     npm_out=""
     if ! npm_out=$(npm install --omit=dev --no-audit --no-fund 2>&1); then
         echo -e "${red}✖ Error: Falló 'npm install --omit=dev' en /root/joif-core.${plain}"
@@ -308,7 +320,8 @@ fi
 cat << EOF > /etc/systemd/system/joif.service
 [Unit]
 Description=JOIF Web Panel and CheckUser API
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
@@ -318,6 +331,7 @@ WorkingDirectory=/root/joif-core
 ExecStart=${NODE_BIN} server.js
 Restart=always
 RestartSec=3
+TimeoutStopSec=5
 
 [Install]
 WantedBy=multi-user.target
@@ -419,7 +433,7 @@ echo -e "${cyan}━━━━━━━━━━━━━━━━━━━━━�
 echo -e "  ${green}✅ JOIF CLOUD v2.0 INSTALADO Y OPERATIVO${plain}"
 echo -e "${cyan}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${plain}"
 echo -e "  ${gray}Dominio / IP :${plain} ${yellow}${user_domain}${plain} (${IP})"
-echo -e "  ${gray}Panel Web    :${plain} ${cyan}http://${user_domain}:3000/${plain} ${gray}(o http://${user_domain}/panel/ vía WS :80)${plain}"
+echo -e "  ${gray}Panel Web    :${plain} ${cyan}http://${user_domain}:3000/${plain} ${gray}(o http://${user_domain}/panel/ al activar WS-Proxy en menu -> 2 -> 1)${plain}"
 echo -e "  ${gray}Protección   :${plain} ${green}Escudo Anti-Torrent + Anti-SPAM activado${plain}"
 echo -e "  ${gray}Consola      :${plain} Escribe ${green}menu${plain} para administrar el servidor"
 echo -e "${cyan}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${plain}"
